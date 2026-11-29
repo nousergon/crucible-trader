@@ -266,7 +266,7 @@ jobs:
             || { echo "::error::SHA256SUMS does not name $SHA256 $name"; exit 1; }
           (cd dist && sha256sum --check --strict SHA256SUMS)
 
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5  # v6.3.1
         with:
           role-to-assume: arn:aws:iam::711398986525:role/crucible-v2-github-trader-wheel
           aws-region: us-east-1
