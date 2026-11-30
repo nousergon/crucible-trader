@@ -65,5 +65,5 @@ jobs:
   notify-main-failure:
     needs: [canary]
     if: ${{ always() && (failure() || (contains(needs.*.result, 'cancelled') && !cancelled())) }}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@46ff3292bcc2b12fad884ca19c3b461fb51b7373
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@dee83b63670ec30ebead656064841378298e4a0c
     secrets: inherit
