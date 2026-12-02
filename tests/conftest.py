@@ -17,6 +17,7 @@ import json
 import math
 import random
 from collections.abc import Callable
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -319,3 +320,11 @@ def _gateway_port_listens(monkeypatch) -> None:
 def _local_flex_source(tmp_path, monkeypatch):
     """Daily recovery reads an empty local source unless a test supplies Flex files."""
     monkeypatch.setenv("CRUCIBLE_TRADER_IB_FLEX_URI", str(tmp_path / "empty-flex"))
+
+
+@pytest.fixture(autouse=True)
+def _trade_alert_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the box trade alert's own-disk markers out of the real home directory."""
+    from crucible_trader.box import trade_alert
+
+    monkeypatch.setattr(trade_alert, "STATE_DIR", tmp_path / "trade-alert-state")
