@@ -622,3 +622,35 @@ def test_a_changed_condition_is_sent_and_a_failed_send_is_retried(tmp_path: Path
         _store({"status": "ok"}), now=NOW, trade=rec.trade, status=rec.status, state_dir=state
     )
     assert len(rec.statuses) == 2  # a different message is a different condition
+
+
+class _UnreadableDir(type(Path())):  # type: ignore[misc]
+    """A state directory whose markers cannot be checked."""
+
+    def exists(self, *args: Any, **kwargs: Any) -> bool:
+        raise OSError("permission denied")
+
+
+def test_an_unreadable_state_directory_sends_rather_than_stays_silent(tmp_path: Path) -> None:
+    rec = _Recorder()
+    state = _UnreadableDir(tmp_path / "state")
+    for _ in range(2):
+        alert.run_alerts(
+            _store({"status": "failed"}),
+            now=NOW,
+            trade=rec.trade,
+            status=rec.status,
+            state_dir=state,
+        )
+    assert len(rec.statuses) == 2  # no marker could be read, so nothing is suppressed
+
+
+def test_a_marker_that_cannot_be_written_still_counts_the_send_as_delivered(tmp_path: Path) -> None:
+    rec = _Recorder()
+    state = tmp_path / "state"
+    state.write_text("a file where the state directory should be")
+    outcome = alert.run_alerts(
+        _store({"status": "failed"}), now=NOW, trade=rec.trade, status=rec.status, state_dir=state
+    )
+    assert not outcome.failed and len(rec.statuses) == 1
+    assert state.read_text() == "a file where the state directory should be"
