@@ -194,19 +194,28 @@ def send_daemon_status(message: str, *, essential: bool = False) -> bool:
     return bool(send_message(message, message_thread_id=_topic_thread_id("warning")))
 
 
-def send_trading_notice(message: str, *, auto_fix: str) -> bool:
+def send_trading_notice(message: str, *, auto_fix: str, silent: bool = False) -> bool:
     """Send a daily trading notice straight to the ``#trades`` topic.
 
     For the v2 market-open and market-close notices (alpha-engine-config-I12024):
     they carry exactly the footer their sender declares (``auto_fix``;
     ``INFORMATIONAL`` carries none). Routes, in order: the ``#trades`` topic,
     the ops-health topic, then the chat with no topic.
+
+    ``silent`` sends without a phone push, which krepis records as severity
+    ``info`` rather than ``warning`` (alpha-engine-config-I14071).
     """
     routes = _routes("info")
     primary = routes[0]
     label = message.split("\n", 1)[0].replace("*", "").strip()
     for i, thread in enumerate(routes):
-        if send_message(message, message_thread_id=thread, auto_fix=auto_fix):
+        if (
+            send_message(
+                message, message_thread_id=thread, auto_fix=auto_fix, disable_notification=True
+            )
+            if silent
+            else send_message(message, message_thread_id=thread, auto_fix=auto_fix)
+        ):
             if i:
                 logger.warning(
                     "Trading notice re-routed from topic %s to %s: %s", primary, thread, label

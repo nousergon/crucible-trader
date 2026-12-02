@@ -225,7 +225,7 @@ def test_a_session_with_no_orders_says_so() -> None:
     assert rec.statuses[1].endswith("the book needed no orders")
 
 
-def test_a_stale_or_absent_run_record_is_reported() -> None:
+def test_a_stale_or_absent_run_record_is_reported(tmp_path: Path) -> None:
     rec = _Recorder()
     stale = _store({"status": "ok"}, at=NOW - dt.timedelta(hours=4))
     assert alert.run_alerts(stale, now=NOW, trade=rec.trade, status=rec.status) == alert.Outcome(
@@ -233,7 +233,9 @@ def test_a_stale_or_absent_run_record_is_reported() -> None:
     )
     assert "2026-11-04: NO RUN RECORD" in rec.statuses[0]
     empty = alert.Store(_S3({}), "bucket", "")
-    alert.run_alerts(empty, now=NOW, trade=rec.trade, status=rec.status)
+    alert.run_alerts(
+        empty, now=NOW, trade=rec.trade, status=rec.status, state_dir=tmp_path / "other"
+    )
     assert len(rec.statuses) == 2 and rec.trades == []
 
 
@@ -590,3 +592,33 @@ def test_realized_on_sale(price: float, shares: int, cost: float | None, expecte
         assert got is None
     else:
         assert got == (expected[0], pytest.approx(expected[1]))
+
+
+def test_a_failed_session_status_is_sent_once_per_day_and_condition(tmp_path: Path) -> None:
+    """alpha-engine-config-I14071: NO ORDERS PLACED went out three times in 20 minutes."""
+    failed = {"status": "failed", "reason": "gateway down"}
+    rec = _Recorder()
+    state = tmp_path / "state"
+    for _ in range(3):
+        outcome = alert.run_alerts(
+            _store(failed), now=NOW, trade=rec.trade, status=rec.status, state_dir=state
+        )
+        assert not outcome.failed
+    assert len(rec.statuses) == 1 and "NO ORDERS PLACED" in rec.statuses[0]
+
+
+def test_a_changed_condition_is_sent_and_a_failed_send_is_retried(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    down = _Recorder(result=False)
+    alert.run_alerts(
+        _store({"status": "failed"}), now=NOW, trade=down.trade, status=down.status, state_dir=state
+    )
+    rec = _Recorder()
+    alert.run_alerts(
+        _store({"status": "failed"}), now=NOW, trade=rec.trade, status=rec.status, state_dir=state
+    )
+    assert len(down.statuses) == 1 and len(rec.statuses) == 1  # undelivered, so retried
+    alert.run_alerts(
+        _store({"status": "ok"}), now=NOW, trade=rec.trade, status=rec.status, state_dir=state
+    )
+    assert len(rec.statuses) == 2  # a different message is a different condition

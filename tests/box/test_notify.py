@@ -187,6 +187,14 @@ def test_trading_notice_text_and_route_order(monkeypatch: pytest.MonkeyPatch) ->
     ]
 
 
+def test_a_silent_trading_notice_is_sent_without_a_push(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _transport(monkeypatch)
+    assert notify.send_trading_notice("m", auto_fix="x", silent=True) is True
+    assert sent == [
+        ("m", {"message_thread_id": TRADES, "auto_fix": "x", "disable_notification": True})
+    ]
+
+
 def test_trading_notice_to_the_first_route_logs_nothing_and_a_total_failure_is_false(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
