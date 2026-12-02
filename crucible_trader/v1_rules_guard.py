@@ -32,7 +32,8 @@ the run's ``v1_trading_rules_outstanding`` metric (status ``BREACH``, or
 ERROR, and the session trades.
 
 **What enforces it is CI, from a date.** The private record carries
-``enforce_from`` (2026-11-30). From that date:
+``enforce_from`` (2026-12-14; first 2026-11-30, moved by Brian's ruling on
+alpha-engine-config-I15096 for the five rules still owed). From that date:
 
 * this repository's `tests/test_v1_rules_guard.py` fails while
   :data:`OWED_RULES` is non-empty, so every trader PR and `main` go red until
@@ -162,6 +163,55 @@ IMPLEMENTED_RULES: Mapping[str, Implementation] = {
             "::TestTheBands::test_churn_by_small_moves_is_a_rolling_breach"
         ),
     ),
+    # alpha-engine-config-I14077 hard-risk layer (live 2026-11-23): the loss
+    # floor, drawdown ladder, re-entry lockout and their precedence are read from
+    # the broker in `hard_risk.py`; the negative-alpha exit is the engine's
+    # forced-exit mask. The rebalance band is the engine's band, enforced again
+    # by the router. Moved from OWED_RULES 2026-12-02; thresholds are compared in
+    # the private record, not here.
+    "position_loss_floor": Implementation(
+        location="crucible-trader:crucible_trader/hard_risk.py:decide",
+        test=(
+            "crucible-trader:tests/test_hard_risk.py"
+            "::TestDecide::test_a_16pct_loser_is_cut_and_locked_for_five_sessions"
+        ),
+    ),
+    "drawdown_ladder": Implementation(
+        location="crucible-trader:crucible_trader/hard_risk.py:decide",
+        test=(
+            "crucible-trader:tests/test_hard_risk.py"
+            "::TestDecide::test_the_drawdown_tier_forces_the_lowest_conviction_names"
+        ),
+    ),
+    "hard_risk_reentry_lockout": Implementation(
+        location="crucible-trader:crucible_trader/hard_risk.py:carried_state",
+        test=(
+            "crucible-trader:tests/test_hard_risk.py"
+            "::TestDecide::test_an_expired_lockout_is_dropped_and_a_live_one_is_forced"
+        ),
+    ),
+    "hard_risk_precedence": Implementation(
+        location="crucible-trader:crucible_trader/hard_risk.py:enforce_precedence",
+        test=(
+            "crucible-trader:tests/test_hard_risk.py"
+            "::TestEnforcePrecedence::test_a_buy_of_a_name_cut_today_refuses_the_whole_plan"
+        ),
+    ),
+    "negative_alpha_exit": Implementation(
+        location="crucible:crucible/portfolio.py:forced_exit_mask",
+        test=(
+            "crucible:tests/test_hard_risk.py"
+            "::TestForcedExitsBypassTheBudgetAndTheDiscretionaryPolicy"
+            "::test_a_negative_alpha_held_name_is_forced_even_when_discretionary"
+        ),
+    ),
+    "rebalance_band": Implementation(
+        location="crucible-trader:crucible_trader/order_router.py:rebalance_band_usd",
+        test=(
+            "crucible-trader:tests/test_order_router.py"
+            "::test_a_resize_inside_the_engines_band_is_not_traded"
+        ),
+    ),
 }
 
 
@@ -171,8 +221,10 @@ class RulesRecordError(ValueError):
 
 #: From this date `tests/test_v1_rules_guard.py` fails while
 #: :data:`OWED_RULES` is non-empty. Mirrors the private record's
-#: ``enforce_from``; moving it later weakens a guard (red line 3).
-CI_ENFORCE_FROM = dt.date(2026, 11, 30)
+#: ``enforce_from``; moving it later weakens a guard (red line 3). Moved from
+#: 2026-11-30 to 2026-12-14 by Brian (alpha-engine-config-I15096, 2026-12-02)
+#: while the sweep builds the five rules left in OWED_RULES.
+CI_ENFORCE_FROM = dt.date(2026, 12, 14)
 
 #: The money-path v1 rules the private record still owes (`pending`, or
 #: carrying a `deferred` executor parameter). A PR that implements one moves it
@@ -184,16 +236,10 @@ CI_ENFORCE_FROM = dt.date(2026, 11, 30)
 OWED_RULES: frozenset[str] = frozenset(
     {
         "gap_stop_intraday",
-        "position_loss_floor",
-        "drawdown_ladder",
-        "negative_alpha_exit",
-        "hard_risk_reentry_lockout",
-        "hard_risk_precedence",
         "research_exit_signal",
         "expectancy_derisk_gate",
         "intraday_resolve",
         "stance_caps",
-        "rebalance_band",
     }
 )
 
