@@ -54,8 +54,10 @@ no streamed last price is skipped on that poll, never read as a 0% drop.
 
 Every intraday poll is recorded on the same document, under ``intraday``
 (``trader_gap_stop.v2``): the names watched, the deepest drop seen for each,
-and every fire with what became of it. It is rewritten before an intraday exit
-is sent, and when the watch ends.
+and every fire with what became of it. It is written when the watch starts,
+rewritten on every poll (before any exit of that poll is sent) and again once
+the send's result is known, so a fire reads ``pending`` until then and then
+says what the broker did. A session that stops mid-send leaves it ``unknown``.
 """
 
 from __future__ import annotations
@@ -79,6 +81,7 @@ __all__ = [
     "GAP_STOP_SCHEMA_VERSION",
     "GapCheck",
     "IntradayGapWatch",
+    "PENDING_OUTCOME",
     "apply_gap_exits",
     "check_gaps",
     "exit_decision",
@@ -95,6 +98,9 @@ DEFAULT_GAP_STOP_PCT = 0.15
 
 #: The reason an exit fired by the all-session poll is released under.
 GAP_STOP_INTRADAY_EXIT = "catastrophic_gap_stop_intraday"
+
+#: An intraday fire's outcome until the send's result is known.
+PENDING_OUTCOME = "pending"
 
 #: ``v2`` added ``intraday`` (None when nothing polled: immediate timing).
 GAP_STOP_SCHEMA_VERSION = "trader_gap_stop.v2"
@@ -327,6 +333,12 @@ class IntradayGapWatch:
         """Record what became of ``symbol``'s fire."""
         self.outcomes[symbol] = outcome
 
+    def close_pending(self, outcome: str) -> None:
+        """Give every fire whose outcome is still pending ``outcome``."""
+        for symbol in self.fired:
+            if self.outcomes.get(symbol, PENDING_OUTCOME).startswith(PENDING_OUTCOME):
+                self.outcomes[symbol] = outcome
+
     def end(self, why: str) -> None:
         """Stop watching (once): the reason is kept on the record."""
         if self.state == "watching":
@@ -350,7 +362,7 @@ class IntradayGapWatch:
                     "reference_close": check.reference_close,
                     "shares": check.shares,
                     "fired_at_utc": _stamp(self.fired_at[symbol]),
-                    "outcome": self.outcomes.get(symbol, "pending"),
+                    "outcome": self.outcomes.get(symbol, PENDING_OUTCOME),
                 }
                 for symbol, check in sorted(self.fired.items())
             },

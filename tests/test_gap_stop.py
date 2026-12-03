@@ -10,7 +10,7 @@ import pytest
 from crucible.keys import data_panel_key
 from crucible.store import LocalStore
 
-from crucible_trader.entry_timing import entry_watch_key
+from crucible_trader.entry_timing import NYSE_ZONE, entry_watch_key
 from crucible_trader.gap_stop import (
     DEFAULT_GAP_STOP_PCT,
     GAP_STOP_EXIT,
@@ -26,7 +26,7 @@ from crucible_trader.gap_stop import (
 )
 from crucible_trader.kill_switch import TradingHaltedError
 from crucible_trader.order_router import GAP_STOP_VAR, RouterConfig, RouterSettingsError
-from tests.test_entry_timing import PATHS, TimedIB, _run_day, _timed_router
+from tests.test_entry_timing import PATHS, TimedIB, _run_day, _timed_router, et
 from tests.test_order_router import DAY, RoutingIB, _book, _config, _env, _halt, _router
 
 T0 = dt.datetime(2026, 9, 9, 13, 35, tzinfo=dt.UTC)
@@ -348,7 +348,7 @@ def test_a_held_name_that_gaps_at_11_is_sold_whole_on_that_poll(store, capsys) -
     ((row),) = _rows(store)
     assert (row["side"], row["status"], row["trigger"]) == ("sell", "sent", GAP_STOP_INTRADAY_EXIT)
     intraday = _intraday(store)
-    assert intraday["exits"]["BBB"]["outcome"] == "sent"
+    assert intraday["exits"]["BBB"]["outcome"] == "placed: broker status Filled, 500 of 500 filled"
     assert intraday["exits"]["BBB"]["drop"] == pytest.approx(0.16)
     assert intraday["state"] == "ended: complete"
     assert intraday["polls"] == 85  # one a minute, 09:36 to 11:00
@@ -434,7 +434,7 @@ def test_a_dropped_gateway_ends_the_gap_watch_without_failing_the_session(store,
     ib.connected = False
     assert list(batches) == []
     assert _intraday(store)["state"] == "ended: the gateway connection dropped"
-    assert "no longer watches BBB" in capsys.readouterr().err
+    assert "only the intraday gap stop was watching (BBB)" in capsys.readouterr().err
 
 
 def test_the_kill_switch_stops_the_gap_watch_too(store) -> None:
@@ -455,3 +455,186 @@ def test_immediate_timing_checks_the_gap_only_at_the_start(store) -> None:
     router = _router(store, ib, config=_config(gap_stop_pct=0.15))
     assert list(router.batches(_book({"BBB": 0.25}))) == []
     assert _intraday(store) is None
+
+
+# -- the record says what the send did, and is written on every poll --------------------
+
+
+class _DroppingIB(TimedIB):
+    """A gateway that drops at ``drop_at`` ET, after which reading the broker raises."""
+
+    def __init__(self, *args, drop_at: dt.time | None = None, stop_fills_at=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.drop_at = drop_at
+        #: (ET time, symbol): the name's protective stop fills then (its shares are gone).
+        self.stop_fills_at = stop_fills_at
+        self.snapshots: list[dict | None] = []
+        self.store = None
+
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        now = self.clock().astimezone(NYSE_ZONE).time()
+        if self.drop_at is not None and now >= self.drop_at:
+            self.connected = False
+        if self.stop_fills_at is not None and now >= self.stop_fills_at[0]:
+            self.book.pop(self.stop_fills_at[1], None)
+        if self.store is not None and self.store.exists(gap_stop_key(DAY)):
+            self.snapshots.append(json.loads(self.store.get_bytes(gap_stop_key(DAY)))["intraday"])
+
+    def _refuse_when_down(self):
+        if not self.connected:
+            raise ConnectionError("Not connected")
+
+    def reqAllOpenOrders(self):  # noqa: N802 - SDK spelling
+        self._refuse_when_down()
+        return super().reqAllOpenOrders()
+
+    def accountSummary(self):  # noqa: N802 - SDK spelling
+        self._refuse_when_down()
+        return super().accountSummary()
+
+
+FLAT = {"BBB": [(dt.time(9, 30), 50.0)]}
+
+
+def test_every_poll_is_on_the_record_while_the_watch_runs(store) -> None:
+    _closes(store, {"BBB": 50.0})
+    ib = _DroppingIB(FLAT, positions={"BBB": 500})
+    ib.store = store
+    _run_day(_timed(store, ib), _book({"BBB": 0.25}))
+    # Null only before the watch starts (the session-start stops sleep first).
+    first = next(i for i, snapshot in enumerate(ib.snapshots) if snapshot is not None)
+    written = ib.snapshots[first:]
+    assert None not in written
+    polls = [snapshot["polls"] for snapshot in written]
+    assert polls[:3] == [0, 1, 2] and polls == sorted(polls) and polls[-1] > 300
+    assert all(snapshot["deepest_drop"] == {"BBB": 0.0} for snapshot in written[1:])
+
+
+def test_an_exit_whose_stop_filled_first_is_recorded_not_sent(store) -> None:
+    # The broker stop sells BBB at 10:59; the gap fires at 11:00 on what was held.
+    _closes(store, {"BBB": 50.0})
+    paths = {"BBB": [(dt.time(9, 30), 50.0), (dt.time(11, 0), 42.0)]}
+    ib = _DroppingIB(paths, positions={"BBB": 500}, stop_fills_at=(dt.time(10, 59), "BBB"))
+    _run_day(_timed(store, ib), _book({"BBB": 0.25}))
+    assert ib.placed() == []
+    assert _intraday(store)["exits"]["BBB"]["outcome"].startswith(
+        "not sent: the send placed nothing"
+    )
+
+
+def test_a_rerun_that_finds_todays_exit_at_the_broker_records_it_adopted(store) -> None:
+    _closes(store, {"BBB": 50.0})
+    path = [(dt.time(9, 30), 50.0), (dt.time(11, 0), 42.0), (dt.time(11, 30), 50.0)]
+    ib = TimedIB({"BBB": [*path, (dt.time(12, 0), 42.0)]}, positions={"BBB": 500}, stall=True)
+    first = _timed(store, ib)
+    batches = iter(first.batches(_book({"BBB": 0.25})))
+    first.send(next(batches))  # the 11:00 exit: it never fills, and the run dies
+    batches.close()
+    # The broker cancelled it unfilled: BBB is still held and the book plans nothing.
+    (exit_trade,) = [t for t in ib.trades() if t.order.orderRef.startswith("crucible-trader|")]
+    exit_trade.orderStatus.status = "Cancelled"
+    ib.clock.now = et(11, 30).astimezone(dt.UTC)  # back above the threshold
+    _run_day(_timed(store, ib), _book({"BBB": 0.25}))
+    assert ib.placed() == [("BBB", "SELL", 500, "11:00")]  # never sent twice
+    assert _intraday(store)["exits"]["BBB"]["outcome"] == (
+        "adopted: today's order on it was already at the broker; no new exit was sent"
+    )
+
+
+def test_an_exit_the_kill_switch_stops_mid_send_is_unknown_not_sent(store) -> None:
+    _closes(store, {"BBB": 50.0})
+    ib = TimedIB({"BBB": [(dt.time(9, 30), 50.0), (dt.time(11, 0), 42.0)]}, positions={"BBB": 500})
+    router = _timed(store, ib)
+    batches = iter(router.batches(_book({"BBB": 0.25})))
+    batch = next(batches)
+    assert _intraday(store)["exits"]["BBB"]["outcome"].startswith("pending")
+    _halt(store, "freeze")
+    with pytest.raises(TradingHaltedError):
+        router.send(batch)
+    batches.close()
+    assert ib.placed() == []
+    assert _intraday(store)["exits"]["BBB"]["outcome"] == (
+        "unknown: the session stopped before the send's result was known"
+    )
+
+
+# -- a gateway lost in the watch's tail does not fail the session's cleanup -------------
+
+
+def test_after_a_dropped_gateway_the_cleanup_keeps_the_stops_it_placed(store) -> None:
+    _closes(store, {"BBB": 50.0})
+    ib = _DroppingIB(FLAT, positions={"BBB": 500}, drop_at=dt.time(11, 0))
+    router = _timed(store, ib)
+    _run_day(router, _book({"BBB": 0.25}))
+    assert router.settle() == 0
+    (row,) = router.protect_holdings()
+    assert row["disposition"] == "not_reasserted"
+    assert "the GTC stops re-asserted after the last order stand" in str(row["reason"])
+    assert ib.stops() == [("BBB", 500, 40.0, "09:35", "Submitted")]
+
+
+def test_after_a_dropped_gateway_an_unconfirmed_stop_still_fails_the_run(store) -> None:
+    from crucible_trader.order_router import ProtectiveStopError
+
+    _closes(store, {"BBB": 50.0})
+    ib = _DroppingIB(FLAT, positions={"BBB": 500}, drop_at=dt.time(11, 0))
+    ib.unqualified.add("BBB")  # no stop can be placed on it
+    router = _timed(store, ib)
+    _run_day(router, _book({"BBB": 0.25}))
+    with pytest.raises(ProtectiveStopError, match="cannot be verified"):
+        router.protect_holdings()
+
+
+def test_a_reconnected_gateway_reasserts_the_stops_as_usual(store) -> None:
+    _closes(store, {"BBB": 50.0})
+    ib = _DroppingIB(FLAT, positions={"BBB": 500}, drop_at=dt.time(11, 0))
+    router = _timed(store, ib)
+    _run_day(router, _book({"BBB": 0.25}))
+    ib.connected = True
+    (row,) = router.protect_holdings()
+    assert row["disposition"] == "kept"
+
+
+def test_the_daily_session_is_served_when_the_gateway_drops_in_the_watch_tail(
+    store, monkeypatch
+) -> None:
+    """Integration: `daily_session_cycle` over the real router, through settle,
+    protect_holdings and the shortfall, with the gateway gone at 11:00."""
+    from types import SimpleNamespace
+
+    from crucible.release import TRADER_PIN_KEY
+    from ib_fakes import FakeSdk, ctx_for
+
+    from crucible_trader import daily_session as module
+    from crucible_trader.daily_session import (
+        SESSION_JOB,
+        ReadOnlyHoldControl,
+        daily_session_cycle,
+    )
+    from tests.test_daily_session import _serveable
+    from tests.test_session import SHA, VERSION, _pin_document
+
+    store.put_bytes(TRADER_PIN_KEY, json.dumps(_pin_document(SHA)).encode())
+    _serveable(store, trading_day=DAY)
+    _closes(store, {"BBB": 50.0})
+    monkeypatch.setattr(
+        module,
+        "load_portfolio_params_from_store",
+        lambda slot, *, store: SimpleNamespace(book_notional_usd=100_000.0),
+    )
+    monkeypatch.setattr(module, "_hard_risk_facts", lambda router: None)
+    ib = _DroppingIB(FLAT, positions={"BBB": 500}, drop_at=dt.time(11, 0))
+    router = _timed(store, ib)
+    ctx = ctx_for(store, SESSION_JOB, day=dt.date.fromisoformat(DAY))
+    result = daily_session_cycle(
+        ctx,
+        broker=ReadOnlyHoldControl(ib, FakeSdk(ib)),
+        router=router,
+        installed_version=VERSION,
+        clock=ib.clock,
+        construct=lambda store_, **kwargs: _book({"BBB": 0.25}),
+    )
+    assert result["outcome"] == "served"
+    assert [row["disposition"] for row in result["protective_stops"]] == ["not_reasserted"]
+    assert _intraday(store)["state"] == "ended: the gateway connection dropped"

@@ -192,6 +192,7 @@ from crucible_trader.gap_stop import (
     DEFAULT_GAP_STOP_PCT,
     GAP_STOP_EXIT,
     GAP_STOP_INTRADAY_EXIT,
+    PENDING_OUTCOME,
     GapCheck,
     IntradayGapWatch,
     apply_gap_exits,
@@ -1172,6 +1173,10 @@ class PaperOrderRouter:
         #: The session-start gap check and its record, which the intraday poll extends.
         self._gap_checks: tuple[GapCheck, ...] = ()
         self._gap_document: dict[str, object] | None = None
+        #: Why the gateway was lost while only the gap watch ran, or None.
+        self._gateway_lost: str | None = None
+        #: The last in-session stop failure not yet cleared by a later success.
+        self._unprotected: str | None = None
 
     @property
     def records(self) -> tuple[ExecutionRecord, ...]:
@@ -1464,10 +1469,11 @@ class PaperOrderRouter:
                     entry.status = "sent"
                 self._protect_in_session("after the adopted orders")
             quotes.subscribe(e.symbol for e in watch.waiting())
-            if gap_watch is not None and (
-                unstreamed := [s for s in gap_watch.watching() if s not in quotes]
-            ):
-                quotes.subscribe(unstreamed)
+            if gap_watch is not None:
+                if unstreamed := [s for s in gap_watch.watching() if s not in quotes]:
+                    quotes.subscribe(unstreamed)
+                # On the record from the start, so a day with no fire still shows the watch.
+                self._write_intraday_gaps(gap_watch)
             watch.write(self._clock())
             while watch.waiting() or (gap_watch is not None and gap_watch.active):
                 # The switch is re-read on every poll, not only before a batch.
@@ -1480,10 +1486,13 @@ class PaperOrderRouter:
                         )
                     assert gap_watch is not None  # the loop runs only while one is active
                     gap_watch.end("the gateway connection dropped")
+                    self._gateway_lost = (
+                        "the gateway connection dropped while only the intraday gap stop was "
+                        f"watching ({', '.join(gap_watch.watching())}), after every order went"
+                    )
                     print(
-                        "order_router: the gateway connection dropped; the intraday gap stop "
-                        f"no longer watches {', '.join(gap_watch.watching())} (their broker "
-                        "stops stand)",
+                        f"order_router: {self._gateway_lost}; it no longer watches them (their "
+                        "broker stops stand)",
                         file=sys.stderr,
                     )
                     break
@@ -1505,9 +1514,11 @@ class PaperOrderRouter:
                     )
                     if gapped:
                         watch.write(now)
+                        before = len(self._records)
                         yield tuple(by_key[e.order_key] for e in gapped)
                         for entry in gapped:
                             entry.status = "sent"
+                        self._settle_gap_sends(gap_watch, gapped, self._records[before:])
                         names = ", ".join(entry.symbol for entry in gapped)
                         self._protect_in_session(f"after the intraday gap exit of {names}")
                 seen = {e.order_key: e.observe(quotes(e.symbol)) for e in watch.waiting()}
@@ -1583,6 +1594,9 @@ class PaperOrderRouter:
         finally:
             quotes.close()
             if gap_watch is not None:
+                gap_watch.close_pending(
+                    "unknown: the session stopped before the send's result was known"
+                )
                 gap_watch.end("the session stopped" if watch.state == "watching" else "complete")
                 self._write_intraday_gaps(gap_watch)
             no_vwap = sorted(
@@ -1620,8 +1634,10 @@ class PaperOrderRouter:
         whole under :data:`GAP_STOP_INTRADAY_EXIT`: its waiting sell is resized
         and released, its waiting buy is dropped for a sell under the same key,
         and a name with no order today gains one. A name whose one order of the
-        day already went is recorded, logged and not sent. The record is written
-        before anything is returned to be sent.
+        day already went is recorded, logged and not sent. The record is
+        rewritten on every poll, before anything is returned to be sent; a
+        released exit stays ``pending`` until :meth:`_settle_gap_sends` reads
+        what the send did.
         """
         if now >= ends_at:
             gap_watch.end("the expiry: nothing is polled after it")
@@ -1669,7 +1685,9 @@ class PaperOrderRouter:
                 watch.entries.append(entry)
             by_key[order.key] = order
             ledger.release_sell(entry, GAP_STOP_INTRADAY_EXIT, now)
-            gap_watch.settle(symbol, "sent")
+            gap_watch.settle(
+                symbol, f"{PENDING_OUTCOME}: released; the send's result not yet known"
+            )
             released.append(entry)
             print(
                 f"order_router: INTRADAY GAP STOP {symbol} at {check.price} is "
@@ -1677,9 +1695,41 @@ class PaperOrderRouter:
                 f"selling all {check.shares} shares",
                 file=sys.stderr,
             )
-        if fired:
-            self._write_intraday_gaps(gap_watch)
+        self._write_intraday_gaps(gap_watch)
         return released
+
+    def _settle_gap_sends(
+        self,
+        gap_watch: IntradayGapWatch,
+        sent: Sequence[WatchedEntry],
+        records: Sequence[ExecutionRecord],
+    ) -> None:
+        """Each released gap exit's outcome, from what :meth:`send` actually recorded.
+
+        ``placed`` carries the broker status and the shares filled; ``adopted``
+        means the broker already held today's order under that key (a rerun),
+        so no new exit went; no record at all means the send placed nothing
+        (no share was held once the name's stops were cancelled).
+        """
+        recorded = {record.order.key: record for record in records}
+        for entry in sent:
+            record = recorded.get(entry.order_key)
+            if record is None:
+                outcome = (
+                    "not sent: the send placed nothing (no share was held once its stops "
+                    "were cancelled)"
+                )
+            elif record.disposition == "adopted":
+                outcome = (
+                    "adopted: today's order on it was already at the broker; no new exit was sent"
+                )
+            else:
+                outcome = (
+                    f"{record.disposition}: broker status {record.broker_status}, "
+                    f"{record.filled_quantity:g} of {entry.quantity} filled"
+                )
+            gap_watch.settle(entry.symbol, outcome)
+        self._write_intraday_gaps(gap_watch)
 
     def _write_intraday_gaps(self, gap_watch: IntradayGapWatch) -> None:
         """Rewrite the day's gap-stop record with the intraday poll on it. Never raises."""
@@ -1761,12 +1811,14 @@ class PaperOrderRouter:
         try:
             results = self.protect_holdings()
         except ProtectiveStopError as exc:
+            self._unprotected = f"{moment}: {exc}"
             self._stop_events.append({"moment": moment, "error": str(exc)})
             print(
                 f"order_router: {moment}: {exc}; re-attempted at the session's end",
                 file=sys.stderr,
             )
             return
+        self._unprotected = None
         self._stop_events.extend(
             {"moment": moment, **result} for result in results if result["disposition"] != "kept"
         )
@@ -1959,7 +2011,30 @@ class PaperOrderRouter:
         confirmed -- first. A stop on a name no longer held is cancelled. The
         kill switch is re-read before every stop. Every name is attempted; any
         that could not be protected raise :class:`ProtectiveStopError` at the end.
+
+        **After the gateway was lost in the gap watch's tail** (every order
+        already out, and :meth:`_protect_in_session` already re-asserted the
+        stops after the last of them), the broker cannot be read. If that last
+        re-assertion succeeded, the stops it placed stand at the broker (GTC) and
+        nothing is re-asserted: one ``not_reasserted`` row says why. If it had
+        failed, a name may be unprotected and this raises.
         """
+        if self._gateway_lost is not None and not self._client.isConnected():
+            if self._unprotected is not None:
+                raise ProtectiveStopError(
+                    f"{self._gateway_lost}, and the last in-session stop re-assertion had "
+                    f"failed ({self._unprotected}); the stops cannot be verified"
+                )
+            return (
+                {
+                    "symbol": None,
+                    "disposition": "not_reasserted",
+                    "reason": (
+                        f"{self._gateway_lost}; the GTC stops re-asserted after the last order "
+                        "stand at the broker"
+                    ),
+                },
+            )
         assert_trading_permitted(self._store, self._day)
         positions = IbPaperStatementSource(self._client).read_statement(self._day).positions
         stops = self._open_stops()
@@ -2067,7 +2142,9 @@ class PaperOrderRouter:
         what reconciliation then settles. Returns how many are still working.
         """
         waited = 0.0
-        while self._working and waited < timeout_s:
+        # A lost gateway applies no further status: re-record what is known now.
+        lost = self._gateway_lost is not None and not self._client.isConnected()
+        while self._working and waited < timeout_s and not lost:
             if all(t.orderStatus.status in TERMINAL_STATUSES for _, _, t, _ in self._working):
                 break
             self._client.sleep(POLL_INTERVAL_S)
