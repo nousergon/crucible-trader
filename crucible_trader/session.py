@@ -66,6 +66,7 @@ from crucible_trader.hard_risk import (
     hard_risk_key,
 )
 from crucible_trader.hold_book import enforce_hold_book
+from crucible_trader.intraday_resolve import Resolver
 from crucible_trader.kill_switch import BrokerControl, assert_trading_permitted, utcnow
 from crucible_trader.order_book import held_sessions_from_order_books, record_order_book
 from crucible_trader.paper_smoke import RunningWheelMismatchError, running_wheel_disagreement
@@ -168,6 +169,27 @@ def session_cycle(
     # without one (shadow) sends nothing anyway, and a constructor double
     # carries no universe; both are left as they are.
     plan: Planner | None = getattr(router, "plan", None)
+
+    # v1 rule `intraday_resolve`: the router may re-solve the book once a gap
+    # exit frees cash intraday -- through this same constructor, on the same
+    # recorded inputs and hard-risk facts, from the book held then, with every
+    # name stopped out today pinned to zero (`crucible_trader.intraday_resolve`).
+    set_resolver: Callable[[Resolver], None] | None = getattr(router, "set_redeploy_resolver", None)
+    if set_resolver is not None:
+
+        def resolve_again(held: Mapping[str, float], pinned: frozenset[str]) -> TargetBook:
+            return construct(
+                ctx.store,
+                trading_day=day,
+                previous_weights=held,
+                now=clock(),
+                feature_version=feature_version,
+                held_sessions=held_sessions,
+                extra_exits=pinned,
+                **extra,
+            )
+
+        set_resolver(resolve_again)
 
     # The router plans first -- reading the account and pricing each name, and
     # sending nothing -- so the book's share columns carry the shares the plan

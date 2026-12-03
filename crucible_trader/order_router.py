@@ -208,6 +208,13 @@ from crucible_trader.hard_risk import (
     read_broker_facts,
 )
 from crucible_trader.inherited_positions import inherited_for
+from crucible_trader.intraday_resolve import (
+    REDEPLOY_SOURCE,
+    IntradayResolve,
+    Resolver,
+    redeploy_buys,
+    suppressed_by,
+)
 from crucible_trader.kill_switch import assert_trading_permitted, utcnow
 from crucible_trader.order_book import ShareBasis
 from crucible_trader.order_intent import (
@@ -833,6 +840,12 @@ def hard_risk_exits(
     return (*first, *exits, *rest), tuple(buys), reasons
 
 
+def _filled(entries: Iterable[WatchedEntry], records: Iterable[ExecutionRecord]) -> list[str]:
+    """The names of ``entries`` whose order this send placed and the broker filled any of."""
+    filled = {r.order.key for r in records if r.disposition == "placed" and r.filled_quantity > 0}
+    return [e.symbol for e in entries if e.order_key in filled]
+
+
 def book_cash(book: TargetBook, positions: Mapping[str, int], *, quote: QuoteSource) -> float:
     """The book's cash at the session start: its notional less the held book's value.
 
@@ -1177,6 +1190,9 @@ class PaperOrderRouter:
         self._gateway_lost: str | None = None
         #: The last in-session stop failure not yet cleared by a later success.
         self._unprotected: str | None = None
+        #: The engine re-solve the session hands over (`intraday_resolve`), and its book.
+        self._resolver: Resolver | None = None
+        self._book: TargetBook | None = None
 
     @property
     def records(self) -> tuple[ExecutionRecord, ...]:
@@ -1192,7 +1208,17 @@ class PaperOrderRouter:
         """The live sizing: ``min(ceiling_usd, NetLiquidation)``. Raises when unreadable."""
         return SessionSizing(ceiling_usd=ceiling_usd, nav_usd=self._net_liquidation())
 
+    def set_redeploy_resolver(self, resolver: Resolver) -> None:
+        """Switch on the intraday resolve (`crucible_trader.intraday_resolve`).
+
+        ``resolver`` is the engine re-solve the session builds from its own constructor.
+
+        Without it a timed session never redeploys the cash a gap exit frees.
+        """
+        self._resolver = resolver
+
     def batches(self, book: TargetBook) -> Iterable[Sequence[Any]]:
+        self._book = book
         # Memoised: the timed path values the held book at the very prices it
         # planned on, and those are the prices a :meth:`plan` before it read.
         quote, self._plan_quote = self._plan_quote or _MemoQuote(self._quote), None
@@ -1427,6 +1453,7 @@ class PaperOrderRouter:
         )
         self._watch = watch
         ledger = _CashLedger(book_cash)
+        resolve = self._intraday_resolve()
         unknown: list[OrderIntentConflictError] = []
         quotes = IbIntradayQuotes(self._client, self._sdk)
         self._intraday = quotes
@@ -1458,9 +1485,13 @@ class PaperOrderRouter:
                 for entry in gap_exits:
                     ledger.release_sell(entry, urgent[entry.symbol], now)
                 watch.write(now)
+                before = len(self._records)
                 yield tuple(by_key[e.order_key] for e in gap_exits)
                 for entry in gap_exits:
                     entry.status = "sent"
+                if resolve is not None:
+                    gap_only = [e for e in gap_exits if urgent[e.symbol] == GAP_STOP_EXIT]
+                    resolve.exited(_filled(gap_only, self._records[before:]))
             self._protect_in_session("at the session start")
             if adopted:
                 watch.write(now)
@@ -1519,8 +1550,12 @@ class PaperOrderRouter:
                         for entry in gapped:
                             entry.status = "sent"
                         self._settle_gap_sends(gap_watch, gapped, self._records[before:])
+                        if resolve is not None:
+                            resolve.exited(_filled(gapped, self._records[before:]))
                         names = ", ".join(entry.symbol for entry in gapped)
                         self._protect_in_session(f"after the intraday gap exit of {names}")
+                if resolve is not None and resolve.due:
+                    self._redeploy(resolve, watch, by_key, ledger, quotes, now=now)
                 seen = {e.order_key: e.observe(quotes(e.symbol)) for e in watch.waiting()}
                 exits: list[WatchedEntry] = []
                 for entry in watch.waiting():
@@ -1599,6 +1634,8 @@ class PaperOrderRouter:
                 )
                 gap_watch.end("the session stopped" if watch.state == "watching" else "complete")
                 self._write_intraday_gaps(gap_watch)
+            if resolve is not None:
+                self._write_resolve(resolve)
             no_vwap = sorted(
                 e.symbol
                 for e in watch.entries
@@ -1735,6 +1772,123 @@ class PaperOrderRouter:
         """Rewrite the day's gap-stop record with the intraday poll on it. Never raises."""
         assert self._gap_document is not None  # a gap watch follows the session-start check
         self._gap_document["intraday"] = gap_watch.document(self._clock())
+        write_gap_stop_document(self._store, self._day, self._gap_document)
+
+    def _intraday_resolve(self) -> IntradayResolve | None:
+        """The day's resolve state, or None: no resolver, no book, or the gap stop is off."""
+        if self._resolver is None or self._book is None or self._config.gap_stop_pct is None:
+            return None
+        return IntradayResolve(
+            suppressed=suppressed_by(self._book.hard_risk),
+            notional_usd=self._book.portfolio_notional_usd,
+        )
+
+    def _redeploy(
+        self,
+        resolve: IntradayResolve,
+        watch: EntryWatch,
+        by_key: dict[str, PlannedOrder],
+        ledger: _CashLedger,
+        quotes: IbIntradayQuotes,
+        *,
+        now: dt.datetime,
+    ) -> None:
+        """Re-solve the book and queue its buys, when the gate allows. Never raises.
+
+        The free cash is the ledger's cash (the book's cash plus what this run's
+        sells filled, less what its buys committed) less what the buys still
+        waiting will need, less the book's own cash sleeve (its cash weight),
+        which the engine meant to stay cash. The buys join the watch as ordinary timed buys, so
+        each waits for its entry trigger and is sized against the ledger when
+        released, like every other buy. A re-solve that fails is counted and
+        logged, and the cash stays cash for the next session's book.
+        """
+        cash = ledger.cash(
+            (f.execution.orderRef or "", float(f.execution.shares), float(f.execution.price))
+            for f in self._client.fills()
+        )
+        resolver, book = self._resolver, self._book
+        assert resolver is not None and book is not None  # the state exists only with both
+        # v1's `available_redeploy_cash`: the engine's own cash sleeve stays cash.
+        sleeve = max(0.0, book.weights.get(CASH_TICKER, 0.0)) * book.portfolio_notional_usd
+        waiting = sum(e.quantity * e.reference_price for e in watch.waiting() if e.side == "buy")
+        free = cash - waiting - sleeve
+        if not resolve.gate(now, free_cash=free):
+            return
+
+        def price(symbol: str) -> float | None:
+            streamed = quotes(symbol).last if symbol in quotes else None
+            return streamed if streamed is not None else _valid(self._quote(symbol))
+
+        try:
+            positions = IbPaperStatementSource(self._client).read_statement(self._day).positions
+            held = held_weights(
+                positions, quote=price, portfolio_notional_usd=book.portfolio_notional_usd
+            )
+            forced: frozenset[str] = (
+                frozenset(book.hard_risk.forced) if book.hard_risk is not None else frozenset()
+            )
+            resolved = resolver(held, frozenset(resolve.stopped_out) | forced)
+            skip = {e.symbol for e in watch.entries} | resolve.stopped_out | forced
+            skip |= {
+                s
+                for s, w in _tradable(resolved).items()
+                if w > 0
+                and s not in skip
+                and read_order_intent(self._store, self._day, s) is not None
+            }
+            buys = redeploy_buys(
+                resolved,
+                positions=positions,
+                price=price,
+                free_cash=free,
+                skip=skip,
+                band_usd=rebalance_band_usd(resolved),
+                max_order_notional_usd=float(self._config.max_order_notional_usd or 0.0),
+            )
+        except Exception as exc:  # noqa: BLE001 - the cash stays cash; the failure is loud
+            resolve.ran(now, free_cash=free, outcome=f"failed: {type(exc).__name__}: {exc}")
+            print(
+                f"order_router: INTRADAY RESOLVE failed ({type(exc).__name__}: {exc}); "
+                f"${free:,.2f} freed cash stays cash for the next session",
+                file=sys.stderr,
+            )
+            self._write_resolve(resolve)
+            return
+        for buy in buys:
+            order = PlannedOrder(
+                trading_day=self._day,
+                decision=decide(buy.symbol, "buy", buy.shares, price=buy.price, now=now),
+            )
+            by_key[order.key] = order
+            watch.entries.append(
+                WatchedEntry(
+                    symbol=buy.symbol,
+                    order_key=order.key,
+                    quantity=buy.shares,
+                    reference_price=buy.price,
+                    decided_at=now,
+                    side="buy",
+                )
+            )
+        if unstreamed := [b.symbol for b in buys if b.symbol not in quotes]:
+            quotes.subscribe(unstreamed)
+        resolve.ran(
+            now, free_cash=free, outcome=f"{len(buys)} {REDEPLOY_SOURCE} buy(s) queued", buys=buys
+        )
+        print(
+            f"order_router: INTRADAY RESOLVE #{resolve.count}: ${free:,.2f} free after the gap "
+            f"exit(s) of {', '.join(sorted(resolve.stopped_out))}; queued "
+            f"{', '.join(f'{b.symbol} x{b.shares}' for b in buys) or 'no buy'}",
+            file=sys.stderr,
+        )
+        watch.write(now, force=True)
+        self._write_resolve(resolve)
+
+    def _write_resolve(self, resolve: IntradayResolve) -> None:
+        """Put the resolve state on the day's gap-stop record. Never raises."""
+        assert self._gap_document is not None  # a resolve needs the gap stop, which wrote it
+        self._gap_document["intraday_resolve"] = resolve.document()
         write_gap_stop_document(self._store, self._day, self._gap_document)
 
     def _release(
