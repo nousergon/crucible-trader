@@ -131,6 +131,14 @@ sell becomes a full exit and any buy of it is dropped. Hard risk outranks timing
 with timed orders the gap exits are the session's first batch, sent at once and
 never held for an exit trigger; immediately, they lead the opening sells.
 
+**With timed orders the gap is re-checked on every poll until the expiry**
+(:class:`~crucible_trader.gap_stop.IntradayGapWatch`, v1's 60 s cadence): every
+other held name is streamed, and one that falls past the threshold is sold whole
+at once -- its waiting sell resized and released, its waiting buy dropped, or a
+new full exit when the book left it alone. The session keeps polling after its
+last order goes. A name whose one order of the day already went is not sent a
+second: the fire is recorded and logged, and its broker stop is the backstop.
+
 **A name the hard-risk layer forced out is sold the same way**
 (`crucible_trader.hard_risk`, :func:`hard_risk_exits`): whole, right after any gap
 exit, at once and ahead of every timed order. Like every sell, :meth:`PaperOrderRouter.send`
@@ -183,6 +191,9 @@ from crucible_trader.execution_shortfall import (
 from crucible_trader.gap_stop import (
     DEFAULT_GAP_STOP_PCT,
     GAP_STOP_EXIT,
+    GAP_STOP_INTRADAY_EXIT,
+    GapCheck,
+    IntradayGapWatch,
     apply_gap_exits,
     check_gaps,
     exit_decision,
@@ -1158,6 +1169,9 @@ class PaperOrderRouter:
         self._watch: EntryWatch | None = None
         self._intraday: IbIntradayQuotes | None = None
         self._stop_events: list[dict[str, object]] = []
+        #: The session-start gap check and its record, which the intraday poll extends.
+        self._gap_checks: tuple[GapCheck, ...] = ()
+        self._gap_document: dict[str, object] | None = None
 
     @property
     def records(self) -> tuple[ExecutionRecord, ...]:
@@ -1204,16 +1218,40 @@ class PaperOrderRouter:
             urgent.update(forced)
         self._planned = sells + buys
         self._managed = frozenset(_tradable(book)) | inherited | owned
-        if self._config.entry_timing is None or not self._planned:
+        timing = self._config.entry_timing
+        gap_watch = self._intraday_gap_watch(timing, exclude=urgent)
+        if timing is None or not (self._planned or gap_watch is not None):
             # Sells first, so their proceeds are cash before the buys go out.
             return [batch for batch in (sells, buys) if batch]
         return self._timed_orders(
-            self._config.entry_timing,
+            timing,
             sells,
             buys,
-            book_cash=book_cash(book, statement.positions, quote=quote),
+            # No order planned: only the gap watch runs, and it buys nothing.
+            book_cash=book_cash(book, statement.positions, quote=quote) if self._planned else 0.0,
             urgent=urgent,
+            gap_watch=gap_watch,
         )
+
+    def _intraday_gap_watch(
+        self, timing: EntryTimingParams | None, *, exclude: Iterable[str]
+    ) -> IntradayGapWatch | None:
+        """The all-session gap watch, or None (immediate timing, gap stop off, nothing to watch).
+
+        Every name the session-start check measured and did not stop, less the
+        names already sold whole at the start (``exclude``).
+        """
+        threshold = self._config.gap_stop_pct
+        if timing is None or threshold is None:
+            return None
+        watch = IntradayGapWatch.after(
+            self._gap_checks,
+            threshold=threshold,
+            poll_interval_s=timing.poll_interval_s,
+            checked_at=self._clock(),
+            exclude=exclude,
+        )
+        return watch if watch.watching() else None
 
     def plan(self, book: TargetBook) -> tuple[PlannedOrder, ...]:
         """The orders `plan_orders` sizes for ``book`` against the account. Sends nothing.
@@ -1301,17 +1339,15 @@ class PaperOrderRouter:
             positions, reference=safe_reference, live_price=self._live_quote, threshold=threshold
         )
         now = self._clock()
-        write_gap_stop_document(
-            self._store,
+        self._gap_checks = checks
+        self._gap_document = gap_stop_document(
             self._day,
-            gap_stop_document(
-                self._day,
-                checks,
-                threshold=threshold,
-                reference_source=reference.source_key,
-                now=now,
-            ),
+            checks,
+            threshold=threshold,
+            reference_source=reference.source_key,
+            now=now,
         )
+        write_gap_stop_document(self._store, self._day, self._gap_document)
         for check in checks:
             if check.fired:
                 print(
@@ -1339,6 +1375,7 @@ class PaperOrderRouter:
         *,
         book_cash: float,
         urgent: Mapping[str, str] | None = None,
+        gap_watch: IntradayGapWatch | None = None,
     ) -> Iterator[tuple[PlannedOrder, ...]]:
         """Every order, released as its own batch when its trigger fires.
 
@@ -1351,6 +1388,10 @@ class PaperOrderRouter:
         first batch, sent at once, before any stop is placed. Then the names held are
         protected, and every timed batch's names again right after it returns, not
         at the session's end.
+
+        With a ``gap_watch``, every poll until the expiry also re-checks the gap
+        stop on the held names (:meth:`_intraday_gap_exits`), and the polling
+        goes on after the last order is released while any name is watched.
         """
         now = self._clock()
         schedule = params.schedule(now.astimezone(NYSE_ZONE).date())
@@ -1423,21 +1464,52 @@ class PaperOrderRouter:
                     entry.status = "sent"
                 self._protect_in_session("after the adopted orders")
             quotes.subscribe(e.symbol for e in watch.waiting())
+            if gap_watch is not None and (
+                unstreamed := [s for s in gap_watch.watching() if s not in quotes]
+            ):
+                quotes.subscribe(unstreamed)
             watch.write(self._clock())
-            while watch.waiting():
+            while watch.waiting() or (gap_watch is not None and gap_watch.active):
                 # The switch is re-read on every poll, not only before a batch.
                 assert_trading_permitted(self._store, self._day)
                 if not self._client.isConnected():
-                    raise RoutingRefusedError(
-                        f"the gateway connection dropped with {len(watch.waiting())} order(s) "
-                        "still waiting; they were not sent"
+                    if watch.waiting():
+                        raise RoutingRefusedError(
+                            f"the gateway connection dropped with {len(watch.waiting())} "
+                            "order(s) still waiting; they were not sent"
+                        )
+                    assert gap_watch is not None  # the loop runs only while one is active
+                    gap_watch.end("the gateway connection dropped")
+                    print(
+                        "order_router: the gateway connection dropped; the intraday gap stop "
+                        f"no longer watches {', '.join(gap_watch.watching())} (their broker "
+                        "stops stand)",
+                        file=sys.stderr,
                     )
+                    break
                 now = self._clock()
                 watch.polled_at = now
                 if now >= schedule.closes_at:
                     for entry in watch.waiting():
                         entry.status, entry.trigger = "not_sent", "market closed before a trigger"
                     break
+                if gap_watch is not None and gap_watch.active:
+                    gapped = self._intraday_gap_exits(
+                        gap_watch,
+                        watch,
+                        by_key,
+                        ledger,
+                        quotes,
+                        now=now,
+                        ends_at=schedule.expires_at,
+                    )
+                    if gapped:
+                        watch.write(now)
+                        yield tuple(by_key[e.order_key] for e in gapped)
+                        for entry in gapped:
+                            entry.status = "sent"
+                        names = ", ".join(entry.symbol for entry in gapped)
+                        self._protect_in_session(f"after the intraday gap exit of {names}")
                 seen = {e.order_key: e.observe(quotes(e.symbol)) for e in watch.waiting()}
                 exits: list[WatchedEntry] = []
                 for entry in watch.waiting():
@@ -1505,11 +1577,14 @@ class PaperOrderRouter:
                         entry.status = "sent"
                     names = ", ".join(entry.symbol for entry, _ in entries)
                     self._protect_in_session(f"after the timed buy of {names}")
-                if watch.waiting():
+                if watch.waiting() or (gap_watch is not None and gap_watch.active):
                     self._client.sleep(params.poll_interval_s)
             watch.state = "complete"
         finally:
             quotes.close()
+            if gap_watch is not None:
+                gap_watch.end("the session stopped" if watch.state == "watching" else "complete")
+                self._write_intraday_gaps(gap_watch)
             no_vwap = sorted(
                 e.symbol
                 for e in watch.entries
@@ -1527,6 +1602,90 @@ class PaperOrderRouter:
             watch.write(self._clock())
         if unknown:
             raise UnknownOrderStateError(unknown)
+
+    def _intraday_gap_exits(
+        self,
+        gap_watch: IntradayGapWatch,
+        watch: EntryWatch,
+        by_key: dict[str, PlannedOrder],
+        ledger: _CashLedger,
+        quotes: IbIntradayQuotes,
+        *,
+        now: dt.datetime,
+        ends_at: dt.datetime,
+    ) -> list[WatchedEntry]:
+        """The gap stop on this poll: the watched entries to send now as full exits.
+
+        At ``ends_at`` (the expiry) the watch ends instead. A fired name is sold
+        whole under :data:`GAP_STOP_INTRADAY_EXIT`: its waiting sell is resized
+        and released, its waiting buy is dropped for a sell under the same key,
+        and a name with no order today gains one. A name whose one order of the
+        day already went is recorded, logged and not sent. The record is written
+        before anything is returned to be sent.
+        """
+        if now >= ends_at:
+            gap_watch.end("the expiry: nothing is polled after it")
+            return []
+        if not gap_watch.due(now):
+            return []
+        fired = gap_watch.poll(now, lambda symbol: quotes(symbol).last)
+        released: list[WatchedEntry] = []
+        for check in fired:
+            symbol = check.symbol
+            rows = [e for e in watch.entries if e.symbol == symbol]
+            entry = rows[-1] if rows else None
+            if entry is not None and entry.status != "waiting":
+                if entry.side == "sell" and (entry.released_quantity or 0) >= check.shares:
+                    gap_watch.settle(symbol, "already sold whole today")
+                    continue
+                gap_watch.settle(
+                    symbol,
+                    f"not sent: today's one order on {symbol} is already {entry.status}; "
+                    "its broker stop is the backstop",
+                )
+                print(
+                    f"order_router: INTRADAY GAP STOP {symbol} at {check.price} is "
+                    f"{check.drop:.1%} below the {self._day} close {check.reference_close}, "
+                    f"but today's one order on it is already {entry.status}; NOT SENT (its "
+                    "broker stop is the backstop)",
+                    file=sys.stderr,
+                )
+                continue
+            order = PlannedOrder(trading_day=self._day, decision=exit_decision(check, now=now))
+            if entry is not None and entry.side == "sell":
+                entry.quantity = check.shares
+            else:
+                if entry is not None:
+                    entry.status, entry.trigger = "not_sent", f"dropped: {GAP_STOP_INTRADAY_EXIT}"
+                entry = WatchedEntry(
+                    symbol=symbol,
+                    order_key=order.key,
+                    quantity=check.shares,
+                    reference_price=float(order.decision.decision_price),
+                    decided_at=now,
+                    side="sell",
+                    last=check.price,
+                )
+                watch.entries.append(entry)
+            by_key[order.key] = order
+            ledger.release_sell(entry, GAP_STOP_INTRADAY_EXIT, now)
+            gap_watch.settle(symbol, "sent")
+            released.append(entry)
+            print(
+                f"order_router: INTRADAY GAP STOP {symbol} at {check.price} is "
+                f"{check.drop:.1%} below the {self._day} close {check.reference_close}; "
+                f"selling all {check.shares} shares",
+                file=sys.stderr,
+            )
+        if fired:
+            self._write_intraday_gaps(gap_watch)
+        return released
+
+    def _write_intraday_gaps(self, gap_watch: IntradayGapWatch) -> None:
+        """Rewrite the day's gap-stop record with the intraday poll on it. Never raises."""
+        assert self._gap_document is not None  # a gap watch follows the session-start check
+        self._gap_document["intraday"] = gap_watch.document(self._clock())
+        write_gap_stop_document(self._store, self._day, self._gap_document)
 
     def _release(
         self,
