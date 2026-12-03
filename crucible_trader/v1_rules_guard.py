@@ -222,6 +222,16 @@ IMPLEMENTED_RULES: Mapping[str, Implementation] = {
             "::test_a_held_name_that_gaps_at_11_is_sold_whole_on_that_poll"
         ),
     ),
+    # alpha-engine-config-I15097: the cash a gap exit frees is redeployed the same
+    # day through an engine re-solve, under v1's limits (`intraday_resolve`'s
+    # docstring). Moved from OWED_RULES; stacked on gap_stop_intraday, its trigger.
+    "intraday_resolve": Implementation(
+        location="crucible-trader:crucible_trader/intraday_resolve.py:redeploy_buys",
+        test=(
+            "crucible-trader:tests/test_intraday_resolve.py"
+            "::test_a_gap_exit_at_11_redeploys_its_cash_through_the_engine_the_same_day"
+        ),
+    ),
 }
 
 
@@ -244,7 +254,6 @@ OWED_RULES: frozenset[str] = frozenset(
     {
         "research_exit_signal",
         "expectancy_derisk_gate",
-        "intraday_resolve",
         "stance_caps",
     }
 )

@@ -84,7 +84,7 @@ import datetime as dt
 import inspect
 import json
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any, cast
 
 import numpy as np
@@ -589,8 +589,13 @@ def construct_target_book(
     sizing: SessionSizing | None = None,
     held_sessions: Mapping[str, int] | None = None,
     hard_risk: HardRiskInputs | None = None,
+    extra_exits: Collection[str] = (),
 ) -> TargetBook:
     """Construct the book for ``trading_day`` through `construct_book`, or refuse.
+
+    ``extra_exits`` pins more names to zero as forced exits
+    (`SessionInputs.hard_exit`), beside the hard-risk layer's own: the names an
+    intraday re-solve must not rebuy (`crucible_trader.intraday_resolve`).
 
     ``hard_risk`` (the broker's facts and the carried state) applies the
     hard-risk layer: :func:`crucible_trader.hard_risk.decide` over the
@@ -678,6 +683,24 @@ def construct_target_book(
         sessions = [
             dataclasses.replace(raw, hard_exit=hard_exit, buy_multiplier=decision.buy_multiplier)
         ]
+    if extra_exits:
+        (raw,) = sessions
+        tickers = inputs.universe.tickers
+        sentinels = {inputs.universe.benchmark_idx, inputs.universe.cash_idx}
+        pinned = set(extra_exits)
+        before = (
+            np.zeros(len(tickers), dtype=bool)
+            if raw.hard_exit is None
+            else np.asarray(raw.hard_exit, dtype=bool)
+        )
+        hard_exit = np.array(
+            [
+                bool(before[i]) or (i not in sentinels and t in pinned)
+                for i, t in enumerate(tickers)
+            ],
+            dtype=bool,
+        )
+        sessions = [dataclasses.replace(raw, hard_exit=hard_exit)]
     constructed = construct_book(
         recipe=arm.recipe,
         params=params,
