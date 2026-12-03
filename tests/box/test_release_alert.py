@@ -177,6 +177,12 @@ class _Send:
             "sold at the start on the catastrophic gap stop: hard risk never waits for a trigger",
         ),
         (
+            "catastrophic_gap_stop_intraday",
+            "sell",
+            "sold during the day on the catastrophic gap stop, checked on every poll: "
+            "hard risk never waits for a trigger",
+        ),
+        (
             "adopted: already at the broker",
             "buy",
             "already at the broker from an earlier run of today's session",

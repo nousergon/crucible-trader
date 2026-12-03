@@ -139,6 +139,11 @@ def plain_trigger(
         return f"{verb} at the {at} ET expiry: no other trigger fired, and nothing waits past it"
     if raw == "catastrophic_gap_stop":
         return "sold at the start on the catastrophic gap stop: hard risk never waits for a trigger"
+    if raw == "catastrophic_gap_stop_intraday":
+        return (
+            "sold during the day on the catastrophic gap stop, checked on every poll: "
+            "hard risk never waits for a trigger"
+        )
     if raw.startswith("adopted"):
         return "already at the broker from an earlier run of today's session"
     # Unrecognised: the trader's own words. No ``*``, which would open a bold entity.
