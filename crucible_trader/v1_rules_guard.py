@@ -233,11 +233,17 @@ CI_ENFORCE_FROM = dt.date(2026, 12, 14)
 #:
 #: ``gap_stop_intraday`` stays owed: crucible-trader#143 checks the gap once, at
 #: the session start; v1 polled it every 60 s all day.
+#:
+#: Dropped by Brian's rulings of 2026-12-03:
+#:
+#: * ``research_exit_signal``: superseded by v2's own exits, the daily re-rank
+#:   and the -2% negative-alpha forced exit (alpha-engine-config-I15336, A).
+#: * ``expectancy_derisk_gate``: excluded for now. The live-results producer is
+#:   built first and the sizing rule is decided once weeks of figures exist
+#:   (alpha-engine-config-I15338, C).
 OWED_RULES: frozenset[str] = frozenset(
     {
         "gap_stop_intraday",
-        "research_exit_signal",
-        "expectancy_derisk_gate",
         "intraday_resolve",
         "stance_caps",
     }
