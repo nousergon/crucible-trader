@@ -46,6 +46,7 @@ from crucible_trader.reconciliation_job import (
     run_reconciliation,
     unpaged_cash_usd,
 )
+from crucible_trader.strategy_expectancy import expectancy_key
 
 DAY = dt.date(2026, 9, 11)
 PREV = "2026-09-10"
@@ -106,6 +107,8 @@ class TestCleanCycle:
             # Step 5d (I13128): the ledger's journal and its reconciliation view.
             journal_key("nous-ergon-paper", "2026-09-11"),
             ledger_reconciliation_key("nous-ergon-paper", "2026-09-11"),
+            # Step 5f'' (I15418): the day's strategy-expectancy document.
+            expectancy_key("nous-ergon-paper", "2026-09-11"),
             # Step 5e (I13120): the back office's score, filed on a clean day too.
             exception_score_key("2026-09-11"),
             SCORE_CURRENT_KEY,
@@ -152,6 +155,7 @@ class TestFailures:
             exception_proposals_key(DAY.isoformat()),
             journal_key("nous-ergon-paper", DAY.isoformat()),
             ledger_reconciliation_key("nous-ergon-paper", DAY.isoformat()),
+            expectancy_key("nous-ergon-paper", DAY.isoformat()),
             exception_score_key(DAY.isoformat()),
             SCORE_CURRENT_KEY,
         ]
@@ -265,6 +269,7 @@ class TestTheHarnessWritesThisJobsManifest:
             reconciliation_key(DAY.isoformat()),
             journal_key("nous-ergon-paper", DAY.isoformat()),
             ledger_reconciliation_key("nous-ergon-paper", DAY.isoformat()),
+            expectancy_key("nous-ergon-paper", DAY.isoformat()),
             exception_score_key(DAY.isoformat()),
             SCORE_CURRENT_KEY,
         }
