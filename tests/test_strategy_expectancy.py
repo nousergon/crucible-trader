@@ -66,6 +66,8 @@ class TestStatistics:
         assert se.annualised_ratio([0.01]) is None
         assert se.annualised_ratio([0.01, 0.01, 0.01]) is None
         assert se.bootstrap_ci([0.01]) is None
+        # every resample of a flat series has zero spread, so no draw is defined
+        assert se.bootstrap_ci([0.01, 0.01, 0.01]) is None
 
     def test_the_interval_is_deterministic_and_brackets_a_clear_edge(self):
         xs = [0.01 + (0.002 if i % 2 else -0.002) for i in range(60)]
