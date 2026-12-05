@@ -187,6 +187,17 @@ def plant(
         planted_broker = dataclasses.replace(
             broker, cash_usd=broker.cash_usd + PLANTED_CASH_DELTA_USD
         )
+        interest = baseline.interest_posted_usd
+        if interest is not None:
+            # Hold the baseline's matched interest credit fixed too. It is
+            # inferred from the fall in IB's accrual and matches only while the
+            # gap is that fall; the plant moves the gap, so re-matching would
+            # fold the interest into the planted delta (2026-12-03: 474.19).
+            # Declare it as a flow and stop the accrual fall from being
+            # re-inferred, so it is counted exactly once.
+            planted_broker = dataclasses.replace(
+                planted_broker, accrued_cash_usd=anchor.accrued_cash_usd
+            )
         residual = baseline.cash_residual_usd or 0.0
         # Hold the baseline's late-dividend credits fixed: the plant moves the
         # cash, so re-matching them would fold the credits into the planted
@@ -196,6 +207,8 @@ def plant(
             CashFlow(f"owed dividend credited: {c.ticker} {c.pay_date}", c.amount_usd)
             for c in baseline.dividend_credits
         )
+        if interest is not None:
+            held = (*held, CashFlow("interest posted (held from baseline)", interest))
         return (
             dataclasses.replace(
                 base,

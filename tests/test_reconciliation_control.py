@@ -84,6 +84,31 @@ class TestTheRealReconcilerPasses:
         verdict = run_control_arm(inputs)
         assert verdict.passed, verdict.reason()
 
+    def test_a_matched_interest_credit_is_held_out_of_the_cash_plant(self):
+        # The 2026-12-03 shape: broker cash is expected + 474.19 interest, which
+        # the baseline matches from the fall in IB's accrual. The plant moves
+        # the cash, so the credit must be held fixed, not folded into the delta.
+        anchor = BrokerStatement("DU1", PREV, {"AAA": 10}, 1_000.0, accrued_cash_usd=480.0)
+        broker = BrokerStatement("DU1", DAY, {"AAA": 12}, 1_274.19, accrued_cash_usd=5.81)
+        inputs = live_inputs(anchor=anchor, broker=broker)
+        baseline = reconcile(inputs)
+        assert baseline.clean and baseline.interest_posted_usd == pytest.approx(474.19)
+        verdict = run_control_arm(inputs)
+        assert verdict.passed, verdict.reason()
+        cash = next(o for o in verdict.outcomes if o.plant.klass == "cash_delta")
+        assert cash.plant.delta == pytest.approx(1234.56)
+
+    def test_the_cash_plant_is_still_caught_beside_an_interest_credit(self):
+        # Control power kept: a reconciler blind to cash_delta still voids.
+        anchor = BrokerStatement("DU1", PREV, {"AAA": 10}, 1_000.0, accrued_cash_usd=480.0)
+        broker = BrokerStatement("DU1", DAY, {"AAA": 12}, 1_274.19, accrued_cash_usd=5.81)
+        verdict = run_control_arm(
+            live_inputs(anchor=anchor, broker=broker),
+            reconciler=blinded(lambda d: d.klass == "cash_delta"),
+        )
+        assert not verdict.passed
+        assert verdict.missed == ("cash_delta",)
+
     def test_a_dropped_share_finding_beside_an_unpaid_dividend_still_fails(self):
         actions = CorporateActionSet(
             resolved=frozenset({"AAA"}),
