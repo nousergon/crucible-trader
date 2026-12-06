@@ -65,7 +65,7 @@ dependencies = [
 # (`crucible_trader.broker_session.load_sdk`), so CI installs no broker SDK.
 # Locked in `uv.lock` like everything else; `scripts/trader_paper_smoke.sh`
 # installs it from the lock, never by a floating name.
-ib = ["ib-async==2.1.0"]
+ib = ["ib-async==3.0.0"]
 
 [project.scripts]
 # What a DISPATCHED `trader.*` box runs (`crucible_trader.dispatch_entry`,
