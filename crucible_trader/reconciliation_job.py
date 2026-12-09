@@ -181,6 +181,7 @@ from crucible_trader.reconciliation_control import (
     ReconciliationVoidError,
     run_control_arm,
 )
+from crucible_trader.strategy_expectancy import file_strategy_expectancy
 from crucible_trader.tier3_evidence import cash_pack, trading_days_between
 
 _LOG = logging.getLogger(__name__)
@@ -555,6 +556,10 @@ def reconcile_cycle(
             now=now,
             after_close=lambda close: file_statement(ctx, close, now=now),
         )
+        # Step 5f'': the day's strategy-expectancy document (live alpha vs SPY,
+        # IR with its CI lower bound, Sharpe; report only, no sizing reads it;
+        # alpha-engine-config-I15418). Never raises.
+        file_strategy_expectancy(ctx, day=day, now=now)
         # Step 5g: once a month's close and statement are published, rebuild
         # them and the fee bill from stored inputs (1h). Never raises.
         verify_month_rebuild(ctx, day=day, account=broker.account, now=now)
