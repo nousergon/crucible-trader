@@ -62,8 +62,9 @@ logger = logging.getLogger(__name__)
 #: What heals a failed or stalled session the same day (crucible_trader.box.session_watchdog).
 SESSION_WATCHDOG_AUTO_FIX = (
     "the session watchdog restarts a failed or stalled session within 5 minutes, from 09:45 ET "
-    "to 10 minutes before the close, at most twice a day (never one an operator stopped, never "
-    "under the kill switch); each restart sends its own notice"
+    "(from 09:31 ET for one that has written no order book and made no start-up progress for 6 "
+    "minutes) to 10 minutes before the close, at most twice a day (never one an operator "
+    "stopped, never under the kill switch); each restart sends its own notice"
 )
 TRADER_ENV = Path("/home/ec2-user/alpha-engine-config/crucible-trader/trader.env")
 RUNS_PREFIX = "runs/trader.session/"
@@ -132,7 +133,7 @@ class _Paginator(Protocol):
 
 
 class S3Client(Protocol):
-    """The three S3 calls this module makes (a boto3 client, or a test fake)."""
+    """The S3 calls the box modules make (a boto3 client, or a test fake)."""
 
     @property
     def exceptions(self) -> _Exceptions: ...
@@ -140,6 +141,15 @@ class S3Client(Protocol):
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, object]: ...  # noqa: N803
 
     def get_paginator(self, name: str) -> _Paginator: ...
+
+    def put_object(
+        self,
+        *,
+        Bucket: str,  # noqa: N803
+        Key: str,  # noqa: N803
+        Body: bytes,  # noqa: N803
+        ContentType: str,  # noqa: N803
+    ) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -204,6 +214,15 @@ class Store:
             return None, "not a JSON object", None
         modified = response.get("LastModified")
         return cast(Doc, loaded), None, modified if isinstance(modified, dt.datetime) else None
+
+    def put_text(self, relative: str, text: str) -> None:
+        """Write ``text`` (UTF-8) at ``relative``. Raises whatever S3 raises."""
+        self.client.put_object(
+            Bucket=self.bucket,
+            Key=self.key(relative),
+            Body=text.encode("utf-8"),
+            ContentType="text/plain; charset=utf-8",
+        )
 
     def newest_run(self) -> tuple[str, dt.datetime] | None:
         """``(served day, LastModified)`` of the newest session run record."""

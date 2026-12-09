@@ -10,7 +10,7 @@ import json
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -427,9 +427,16 @@ class _S3:
         NoSuchKey = _NoSuchKey
 
     def __init__(
-        self, objects: dict[str, Any], *, broken_list: bool = False, failing: Sequence[str] = ()
+        self,
+        objects: dict[str, Any],
+        *,
+        broken_list: bool = False,
+        failing: Sequence[str] = (),
+        refuse_puts: bool = False,
     ) -> None:
         self.objects, self.broken_list, self.failing = objects, broken_list, set(failing)
+        self.refuse_puts = refuse_puts
+        self.puts: dict[str, tuple[bytes, str]] = {}
 
     def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:  # noqa: N803
         if Key in self.failing:
@@ -440,6 +447,11 @@ class _S3:
 
     def get_paginator(self, _name: str) -> _Paginator:
         return _Paginator(set(self.objects), self.broken_list)
+
+    def put_object(self, *, Bucket: str, Key: str, Body: bytes, ContentType: str) -> None:  # noqa: N803
+        if self.refuse_puts:
+            raise _ClientError("AccessDenied")
+        self.puts[Key] = (Body, ContentType)
 
 
 def _store(objects: dict[str, Any], **kw: Any) -> Store:
@@ -967,3 +979,163 @@ def test_main_pages_from_the_session_start(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(w, "tick", tick)
     assert w.main([], now=_at(9, 30)) == 0 and seen == [_at(9, 30)]
     assert w.main([], now=_at(9, 29)) == 0 and seen == [_at(9, 30)]
+
+
+# --- a missing book is judged from 09:31 (alpha-engine-config-I15808) ---------------
+
+BOOK_KEY = f"trader/order_books/{DAY}.json"
+PROGRESS_KEY = f"runs/trader.session/{DAY}/progress.json"
+
+
+def _progress(*steps: tuple[str, dt.datetime], begun: dt.datetime = STARTED) -> dict[str, Any]:
+    return {
+        "schema_version": "trader_session_progress.v1",
+        "trading_day": DAY,
+        "attempts": [
+            {
+                "pid": 1,
+                "started_at_utc": _iso(begun),
+                "steps": [{"step": s, "at_utc": _iso(at)} for s, at in steps],
+            }
+        ],
+    }
+
+
+def _stalled(**kw: Any) -> w.Facts:
+    """The 2026-12-09 shape: running since 09:30, no book, no watch, no progress."""
+    base: dict[str, Any] = {"now": _at(9, 40), "watch": None, "book": "absent"}
+    base.update(kw)
+    return _facts(**base)
+
+
+def test_a_running_session_with_no_book_and_no_progress_is_restarted_at_09_40() -> None:
+    d = w.decide(_stalled())
+    assert d.action == "restart"
+    assert "started at 09:30 ET and has written no order book" in d.reason
+    assert "no start-up step is on its progress record" in d.reason and "10 minutes ago" in d.reason
+
+
+def test_the_stall_names_the_last_step_reached() -> None:
+    progress = _progress(("started", _at(9, 31)), ("gateway_connected", _at(9, 32)))
+    d = w.decide(_stalled(progress=progress))
+    assert d.action == "restart"
+    assert "its last start-up step was gateway_connected at 09:32 ET, 8 minutes ago" in d.reason
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"book": "present"},
+        {"book": "unreadable"},  # unknown is not absent: the stale-watch rule still applies
+        {"progress_readable": False},
+        {"progress": _progress(("account_read", _at(9, 36)))},  # moving: six minutes not up
+        {"progress": _progress(("book_saved", _at(9, 33)))},  # past the book: the watch rules
+        {"watch": _watch(updated=_at(9, 34))},  # a watch is written after the book
+        {"now": _at(9, 35)},  # five minutes from the start: too young to judge
+        {"now": _at(9, 30)},  # before 09:31
+        {"session": FAILED},  # not running: the restart window governs it
+        {"session": _session(started=_at(15, 0, dt.date(2026, 11, 10)))},  # not today's run
+        {"run": {"status": "ok"}},  # finished
+    ],
+)
+def test_the_missing_book_rule_does_not_fire(kw: dict[str, Any]) -> None:
+    assert w.decide(_stalled(**kw)).action == "none"
+
+
+def test_an_earlier_runs_progress_does_not_count_for_this_run() -> None:
+    restarted = _session(started=_at(9, 41))
+    earlier = _progress(("inputs_read", _at(9, 33)), begun=_at(9, 30))
+    d = w.decide(_stalled(session=restarted, progress=earlier, now=_at(9, 50)))
+    # Inside the window, where the stale-watch rule calls a 9-minute run too young.
+    assert d.action == "restart" and "started at 09:41 ET" in d.reason
+    assert "no start-up step" in d.reason
+
+
+def test_every_guard_still_holds_the_early_restart() -> None:
+    switch = w.decide(_stalled(kill_switch=("engaged", "freeze since x")))
+    assert switch.action == "hold" and switch.report == "kill_switch"
+    chain = w.decide(_stalled(chain=("engaged", "a later run claimed index 4")))
+    assert chain.action == "hold" and chain.report == "chain"
+    assert w.decide(_stalled(busy=("alpha-engine-trader-reconcile.service",))).action == "wait"
+    capped = w.decide(_stalled(restarts=w.MAX_RESTARTS))
+    assert capped.action == "give_up" and capped.report == "give_up"
+
+
+def test_last_progress_reads_only_what_it_understands() -> None:
+    since = _at(9, 30)
+    assert w.last_progress(None, since) is None
+    assert w.last_progress({"attempts": "x"}, since) is None
+    assert w.last_progress({"attempts": ["x", {"started_at_utc": "bad"}]}, since) is None
+    begun = _iso(_at(9, 31))
+    assert w.last_progress({"attempts": [{"started_at_utc": begun, "steps": "x"}]}, since) is None
+    steps = ["x", {"step": "started", "at_utc": "bad"}, {"step": "started", "at_utc": begun}]
+    doc = {"attempts": [{"started_at_utc": begun, "steps": steps}]}
+    assert w.last_progress(doc, since) == ("started", _at(9, 31))
+
+
+def test_a_stalled_start_is_restarted_end_to_end_with_its_journal_saved(tmp_path: Path) -> None:
+    box = _Box(dict(RUNNING.props), journal="09:30 Starting v2 trader daily session...\n")
+    sends = _Sends()
+    store = _store({PROGRESS_KEY: _progress(("started", _at(9, 31)))})
+    outcome = w.tick(store, now=_at(9, 40), run=box, send=sends, state_dir=tmp_path, command=CMD)
+
+    assert outcome.decision.action == "restart"
+    assert box.actions == [["sudo", "-n", w.SYSTEMCTL, "restart", "--no-block", w.SESSION_UNIT]]
+    journal = f"runs/trader.session/{DAY}/journal/20261111T144000Z.txt"
+    s3 = cast(_S3, store.client)
+    assert s3.puts == {
+        f"crucible/{journal}": (
+            b"09:30 Starting v2 trader daily session...\n",
+            "text/plain; charset=utf-8",
+        )
+    }
+    reads = [c for c in box.calls if c[:3] == ["sudo", "-n", "journalctl"]]
+    assert reads and reads[-1][reads[-1].index("--lines") + 1] == str(w.JOURNAL_LINES)
+    # The journal is read before the restart that ends the run it describes.
+    assert box.calls.index(reads[-1]) < box.calls.index(box.actions[0])
+    ((text, _),) = sends.sent
+    assert f"saved at {journal}" in text
+    assert "its last start-up step was started at 09:31 ET" in text
+
+
+def test_a_present_or_unreadable_book_is_left_to_the_other_rules(tmp_path: Path) -> None:
+    for objects, failing in (({BOOK_KEY: {"rows": []}}, ()), ({}, (f"crucible/{BOOK_KEY}",))):
+        box, sends = _Box(dict(RUNNING.props)), _Sends()
+        store = _store(objects, failing=failing)
+        outcome = w.tick(
+            store, now=_at(9, 40), run=box, send=sends, state_dir=tmp_path, command=CMD
+        )
+        assert outcome.decision.action == "none" and box.actions == []
+
+
+def test_an_unreadable_progress_record_is_left_to_the_other_rules(tmp_path: Path) -> None:
+    box, sends = _Box(dict(RUNNING.props)), _Sends()
+    store = _store({}, failing=[f"crucible/{PROGRESS_KEY}"])
+    outcome = w.tick(store, now=_at(9, 40), run=box, send=sends, state_dir=tmp_path, command=CMD)
+    assert outcome.decision.action == "none"
+
+
+def test_a_journal_that_cannot_be_saved_never_stops_the_restart(tmp_path: Path) -> None:
+    box, sends = _Box(FAILED_PROPS), _Sends()
+    refused = w.tick(
+        _store({}, refuse_puts=True),
+        now=_at(12, 0),
+        run=box,
+        send=sends,
+        state_dir=tmp_path,
+        command=CMD,
+    )
+    assert refused.decision.action == "start" and len(box.actions) == 1
+    assert "its journal tail was not saved (_ClientError: AccessDenied)" in refused.decision.reason
+
+    unread = _Box(FAILED_PROPS, journal_rc=1)
+    note = w.save_journal(_store({}), now=_at(12, 0), run=unread)
+    assert note.startswith("its journal tail was not saved (journalctl exited 1")
+
+
+def test_a_held_retry_saves_no_journal(tmp_path: Path) -> None:
+    store = _store({RUN_KEY: HELD_1117})
+    box, sends = _Box(dict(_held().props)), _Sends()
+    outcome = w.tick(store, now=_at(9, 51), run=box, send=sends, state_dir=tmp_path, command=CMD)
+    assert outcome.decision.action == "retry_held"
+    assert cast(_S3, store.client).puts == {}

@@ -4,8 +4,10 @@ Description=v2 trading session watchdog, every 5 minutes in market hours (alpha-
 [Timer]
 # Every five minutes 09:00-15:55 New York time, weekdays, and once at 16:05.
 # The module acts only from 09:45 to ten minutes before the close (15:50 on a
-# full day) on an NYSE trading day, and in the 16:05 pass; every other firing
-# is a no-op. The timezone suffix keeps it there across DST.
+# full day) on an NYSE trading day, and in the 16:05 pass; from 09:31 for a
+# running session that has written no order book and made no start-up progress
+# for six minutes (alpha-engine-config-I15808), so a 09:30 start that stalls is
+# restarted at the 09:40 firing; every other firing is a no-op. The timezone suffix keeps it there across DST.
 OnCalendar=Mon..Fri *-*-* 09..15:00/5:00 America/New_York
 OnCalendar=Mon..Fri *-*-* 16:05:00 America/New_York
 AccuracySec=10s
