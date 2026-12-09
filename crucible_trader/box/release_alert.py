@@ -33,6 +33,12 @@ the process exits non-zero. A state file that cannot be read
 sends nothing (a repeat is the failure this file exists to prevent) and exits
 non-zero.
 
+**The open's follow-up, first.** Each tick first calls
+:func:`crucible_trader.box.market_alert.follow_up_open`: when today's 09:40 open
+notice had a ❌ on the order book, the watch or the predictions, the first tick
+that sees them all ✅ sends one "Market OPEN update" (alpha-engine-config-I15808).
+Whatever it does, the release notices still go out; its failure fails the tick.
+
 **Quiet otherwise.** Nothing on a day that is not an NYSE session, outside
 :data:`WINDOW_OPEN` to :data:`WINDOW_CLOSE`, or when the watch is absent, is
 for another session date, or released nothing.
@@ -54,7 +60,13 @@ from zoneinfo import ZoneInfo
 from krepis.telegram import INFORMATIONAL, brief_alert
 from krepis.trading_calendar import is_trading_day, previous_trading_day
 
-from crucible_trader.box.market_alert import CONSOLE_URL, ENTRY_WATCH_PREFIX
+from crucible_trader.box.market_alert import (
+    CONSOLE_URL,
+    ENTRY_WATCH_PREFIX,
+    SENT_DIR,
+    follow_up_open,
+)
+from crucible_trader.box.market_alert import Outcome as FollowUp
 from crucible_trader.box.trade_alert import TRADER_ENV, Doc, Store, open_store, read_env_file
 
 logger = logging.getLogger(__name__)
@@ -288,10 +300,16 @@ class Outcome:
     sent: int = 0
     undelivered: int = 0
     reason: str = ""
+    #: What the open's follow-up did on this tick.
+    follow_up: FollowUp = FollowUp("not_run", "")
 
     @property
     def failed(self) -> bool:
-        return self.undelivered > 0 or self.reason.startswith("state unreadable")
+        return (
+            self.undelivered > 0
+            or self.reason.startswith("state unreadable")
+            or self.follow_up.failed
+        )
 
 
 def in_window(now: dt.datetime) -> bool:
@@ -305,23 +323,33 @@ def tick(
     now: dt.datetime,
     send: Callable[..., bool],
     state_dir: Path = STATE_DIR,
+    follow_up_dir: Path = SENT_DIR,
 ) -> Outcome:
     """Alert every released order not alerted yet; one message each."""
     local = now.astimezone(NEW_YORK)
     if not in_window(now):
         return Outcome(reason=f"{local:%Y-%m-%d %H:%M} ET is not in a trading-day window")
+    follow_up = _follow_up(store, now=now, send=send, sent_dir=follow_up_dir)
     day = previous_trading_day(local.date()).isoformat()
     watch, error = store.read(f"{ENTRY_WATCH_PREFIX}{day}.json")
     if watch is None:
-        return Outcome(reason=f"no entry watch for book day {day} ({error or 'absent'})")
+        return Outcome(
+            reason=f"no entry watch for book day {day} ({error or 'absent'})", follow_up=follow_up
+        )
     session_date = watch.get("session_date")
     if isinstance(session_date, str) and session_date != local.date().isoformat():
-        return Outcome(reason=f"the watch for {day} is for session {session_date}, not today")
+        return Outcome(
+            reason=f"the watch for {day} is for session {session_date}, not today",
+            follow_up=follow_up,
+        )
     state_path = state_dir / f"{local.date().isoformat()}.json"
     try:
         alerted = load_alerted(state_path)
     except StateUnreadable as exc:
-        return Outcome(reason=f"state unreadable ({exc}); nothing sent so nothing is sent twice")
+        return Outcome(
+            reason=f"state unreadable ({exc}); nothing sent so nothing is sent twice",
+            follow_up=follow_up,
+        )
     sent = undelivered = 0
     for entry in released(watch):
         key = order_key(entry)
@@ -336,7 +364,27 @@ def tick(
         # timeouts inside the watchdog's start budget. All retry next tick.
         undelivered = sum(1 for e in released(watch) if order_key(e) not in alerted)
         break
-    return Outcome(sent, undelivered, f"book day {day}: {sent} sent, {undelivered} undelivered")
+    return Outcome(
+        sent, undelivered, f"book day {day}: {sent} sent, {undelivered} undelivered", follow_up
+    )
+
+
+def _follow_up(
+    store: Store, *, now: dt.datetime, send: Callable[..., bool], sent_dir: Path
+) -> FollowUp:
+    """The open's follow-up; an exception in it is a failed outcome, never a raise.
+
+    Swallowed: any exception reading or rendering the follow-up (a malformed
+    store document, a full disk for its marker). This tick's primary
+    deliverable is the per-order release notices, which must not wait on it.
+    Recorded: the traceback in this unit's journal and a failed tick (exit 1);
+    no marker is written, so the next tick retries it.
+    """
+    try:
+        return follow_up_open(store, now=now, send=send, sent_dir=sent_dir)
+    except Exception as exc:  # noqa: BLE001 -- logged, fails the tick; releases go on
+        logger.exception("v2 release alert: the open follow-up raised")
+        return FollowUp("failed", f"the open follow-up raised {type(exc).__name__}")
 
 
 def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> int:
@@ -356,6 +404,11 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
         return 0
     outcome = tick(open_store(read_env_file(TRADER_ENV)), now=moment, send=send_trading_notice)
     logger.info("v2 release alert: %s", outcome.reason)
+    logger.info(
+        "v2 release alert: open follow-up %s: %s",
+        outcome.follow_up.outcome,
+        outcome.follow_up.reason,
+    )
     if outcome.undelivered:
         logger.error(
             "v2 release alert: %d release alert(s) not delivered; retried next tick",
