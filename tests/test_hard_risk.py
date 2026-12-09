@@ -361,6 +361,7 @@ def test_session_cycle_files_the_record_before_any_order_and_refuses_a_forced_bu
         )
 
     sent: list = []
+    marks: list[str] = []
     router = SimpleNamespace(
         batches=lambda book: [(_order("AAA", "buy"),)], send=lambda batch: sent.append(batch)
     )
@@ -377,8 +378,11 @@ def test_session_cycle_files_the_record_before_any_order_and_refuses_a_forced_bu
             contract_resolver=_contract(HEALTHY),
             construct=construct,
             hard_risk_facts=_facts(AAA=80.0),
+            progress=marks.append,
         )
     assert sent == []
+    # alpha-engine-config-I15808: the record is a named start-up step.
+    assert marks == ["inputs_read", "book_constructed", "hard_risk_written", "book_saved"]
     assert isinstance(seen["hard_risk"], HardRiskInputs)
     filed = json.loads(store.get_bytes(hard_risk_key("2026-09-08")))
     assert filed["forced"] == {"AAA": LOSS_FLOOR_EXIT}

@@ -125,7 +125,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from crucible.calendar import is_trading_day
+from crucible.calendar import is_trading_day, resolve_trading_day
 from crucible.execution import EXECUTION_SHORTFALL_SCHEMA_VERSION, execution_shortfall_key
 from crucible.models import TraderEvidenceBench
 from crucible.portfolio import PortfolioParamsError, load_portfolio_params_from_store
@@ -165,6 +165,14 @@ from crucible_trader.paper_smoke import (
     staging_running_wheel_disagreement,
 )
 from crucible_trader.session import session_cycle
+from crucible_trader.session_progress import (
+    ACCOUNT_READ,
+    GATEWAY_CONNECTED,
+    STARTED,
+    Progress,
+    SessionProgress,
+    no_progress,
+)
 from crucible_trader.settings import Settings
 from crucible_trader.simulated_broker import (
     FILL_SOURCE,
@@ -367,6 +375,7 @@ def daily_session_cycle(
     construct: Callable[..., TargetBook] | None = None,
     environ: Mapping[str, str] | None = None,
     wheel_check: Callable[[Store, str], str | None] | None = None,
+    progress: Progress = no_progress,
 ) -> dict[str, Any]:
     """The job body. Returns the session document; raises on every refusal.
 
@@ -391,6 +400,8 @@ def daily_session_cycle(
 
     try:
         previous_weights, sizing = _held_into_session(ctx.store, router)
+        hard_risk_facts = _hard_risk_facts(router)
+        progress(ACCOUNT_READ)
         constructor = construct or construct_target_book
         result = session_cycle(
             ctx,
@@ -403,8 +414,9 @@ def daily_session_cycle(
             construct=constructor
             if sizing is None
             else functools.partial(constructor, sizing=sizing),
-            hard_risk_facts=_hard_risk_facts(router),
+            hard_risk_facts=hard_risk_facts,
             wheel_check=wheel_check,
+            progress=progress,
         )
         # Orders still working past the per-batch fill bound are waited on
         # (bounded) so the stops below and the shortfall filed after size from
@@ -543,8 +555,12 @@ def run_daily_session(
     clock: Callable[[], dt.datetime] = utcnow,
     run_mode: str | None = None,
     router_factory: RouterFactory = build_router,
+    progress: Progress = no_progress,
 ) -> RunContext:
-    """Run one session as `trader.session`, always closing what it opened."""
+    """Run one session as `trader.session`, always closing what it opened.
+
+    ``progress`` marks each start-up step (`crucible_trader.session_progress`).
+    """
     opened: list[Any] = []
 
     def body(ctx: RunContext) -> dict[str, Any]:
@@ -585,12 +601,14 @@ def run_daily_session(
         else:
             client = connector()
             opened.append(client.disconnect)
+        progress(GATEWAY_CONNECTED)
         return daily_session_cycle(
             ctx,
             broker=ReadOnlyHoldControl(client, sdk),
             router=router,
             installed_version=installed_version,
             clock=clock,
+            progress=progress,
         )
 
     try:
@@ -735,9 +753,14 @@ def main(
     settings = Settings.from_env(source)
     address = GatewayAddress.from_env(source)
     router_config = RouterConfig.from_env(source)
+    store = open_configured_store(settings)
+    # The start-up progress record (alpha-engine-config-I15808), keyed by the
+    # trading day `run_job` binds this run to from the same clock.
+    progress = SessionProgress(store, resolve_trading_day(clock()).isoformat(), clock=clock)
+    progress(STARTED)
     sdk = sdk_loader()
     ctx = run_daily_session(
-        open_configured_store(settings),
+        store,
         connector=lambda: connect(address, readonly=True, sdk_loader=lambda: sdk),
         sdk=sdk,
         router_config=router_config,
@@ -745,6 +768,7 @@ def main(
         clock=clock,
         run_mode=args.run_mode,
         router_factory=router_factory,
+        progress=progress,
     )
     mode = "routed" if router_config.enabled else "shadow"
     printer(f"trader.session {ctx.trading_day} {ctx.run_id}: {mode} session filed")

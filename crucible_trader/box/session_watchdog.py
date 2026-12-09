@@ -3,7 +3,8 @@
 Run by ``alpha-engine-v2-session-watchdog.timer`` every five minutes from 09:00
 to 15:55 New York time on weekdays, and once more at 16:05. It acts only
 between :data:`WINDOW_OPEN` (09:45) and ten minutes before the session's close
-(:data:`WINDOW_CLOSE_BEFORE`), on an NYSE trading day, plus the 16:05 pass.
+(:data:`WINDOW_CLOSE_BEFORE`), on an NYSE trading day, plus the 16:05 pass;
+a running session with no order book is judged from :data:`EARLY_OPEN` (09:31).
 
 **Why this exists.** Brian 2026-11-11: the open notice said "Auto-fix: none;
 nothing on the box retries or restarts the trader". His standing rule is no
@@ -18,7 +19,33 @@ when, today's session has not finished (its entry/exit watch is not
   request in its journal, or it never started today; or
 * the unit is still running but its watch has not been written for
   :data:`STALE_AFTER` (the open/close notices use the same 15 minutes): it is
-  stuck, so it is restarted.
+  stuck, so it is restarted; or
+* the unit is still running, today's order book has not been written, and its
+  start-up progress record (crucible-trader ``session_progress``) has not moved
+  for :data:`EARLY_STALL_AFTER`: judged from :data:`EARLY_OPEN` (09:31), not
+  from 09:45 (below).
+
+**A missing book is judged from 09:31** (alpha-engine-config-I15808). On
+2026-12-09 the 09:30 session wrote nothing for 15 minutes; the stale-watch rule
+above could only call it stuck at 09:45, and the book landed at 09:54. A
+session writes the day's book a few minutes after its start (2.6 minutes on
+2026-12-08), recording each start-up step in
+``runs/trader.session/{day}/progress.json`` on the way. So from 09:31 to the
+last restart, a running session that has no order book for the day, has not
+reached the book step, and whose last progress (or its start, when it recorded
+none) is :data:`EARLY_STALL_AFTER` old, is restarted at once. It is one more
+reason to restart, never a way past a guard: the kill switch, an operator stop,
+the chain, the neighbours and :data:`MAX_RESTARTS` hold it exactly as they hold
+the others. A book that cannot be read (other than absent), or a progress
+record that cannot be read, does not trigger it; the stale-watch rule still
+applies. The timer fires every five minutes, so a 09:30 start that stalls is
+restarted at the 09:40 tick.
+
+**The journal is kept before a restart.** Before it restarts or starts the
+session, the watchdog copies the last :data:`JOURNAL_LINES` lines of the
+session unit's journal to ``runs/trader.session/{day}/journal/{UTC stamp}.txt``
+beside the progress record, so a killed session's last words can be read from
+the store. A copy that fails never stops the restart; its notice says so.
 
 **A HELD day is retried.** A session whose harness inputs were not yet
 published (crucible-trader ``daily_session``: a ``ContractUnavailable`` hold)
@@ -113,6 +140,7 @@ from krepis.trading_calendar import is_trading_day, previous_trading_day, sessio
 
 from crucible_trader.box.market_alert import CONSOLE_URL, ENTRY_WATCH_PREFIX, SESSION_UNIT, Unit
 from crucible_trader.box.trade_alert import (
+    ORDER_BOOK_PREFIX,
     RUNS_PREFIX,
     TRADER_ENV,
     Doc,
@@ -120,6 +148,7 @@ from crucible_trader.box.trade_alert import (
     open_store,
     read_env_file,
 )
+from crucible_trader.session_progress import BOOK_SAVED, journal_key, progress_key
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +172,16 @@ HARD_STOP_UNTIL = dt.time(16, 9)
 #: 15 minutes (``v2_market_alert.WATCH_STALE_AFTER``). A session younger than
 #: this is not judged stale: it has not had the time to write.
 STALE_AFTER = dt.timedelta(minutes=15)
+#: The first minute a running session with no order book is judged
+#: (alpha-engine-config-I15808): one minute after the 09:30 start.
+EARLY_OPEN = dt.time(9, 31)
+#: A running session with no order book whose start-up progress has not moved
+#: for this long is stalled. Measured normal: the 2026-12-08 session wrote its
+#: book 2.6 minutes after its start, its pinned-venv build included; six minutes
+#: is more than twice that.
+EARLY_STALL_AFTER = dt.timedelta(minutes=6)
+#: How many of the session unit's journal lines are saved before a restart.
+JOURNAL_LINES = 200
 MAX_RESTARTS = 2
 #: A held day is retried this long after its last exit (09:31 hold, first retry
 #: 09:51), up to :data:`MAX_HELD_RETRIES` times (to about 12:30 ET).
@@ -187,6 +226,8 @@ def _run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
 
 #: ``clear``; ``engaged`` (with the reason); ``unreadable`` (read as engaged).
 Gate = tuple[Literal["clear", "engaged", "unreadable"], str]
+#: Today's order book: written, plainly absent, or not readable either way.
+BookState = Literal["present", "absent", "unreadable"]
 
 
 @dataclass(frozen=True)
@@ -206,6 +247,13 @@ class Facts:
     restarts: int = 0
     reported: frozenset[str] = field(default_factory=lambda: frozenset[str]())
     held_retries: int = 0
+    #: Today's order book (alpha-engine-config-I15808). The default never
+    #: triggers the missing-book rule.
+    book: BookState = "present"
+    #: The session's start-up progress record, ``None`` when absent.
+    progress: Doc | None = None
+    #: ``False`` when the progress record could not be read (other than absent).
+    progress_readable: bool = True
 
 
 Action = Literal[
@@ -343,6 +391,75 @@ def _held_page(f: Facts, local: dt.datetime, last: dt.datetime) -> Decision | No
     )
 
 
+def last_progress(progress: Doc | None, since: dt.datetime) -> tuple[str, dt.datetime] | None:
+    """``(step, when)`` of the last step the newest attempt begun at or after ``since`` reached.
+
+    ``since`` is when the unit's current run began: an attempt begun before it
+    is a previous run's. ``None`` when no such attempt reached a step.
+    """
+    attempts = None if progress is None else progress.get("attempts")
+    if not isinstance(attempts, list):
+        return None
+    for raw in reversed(cast(list[object], attempts)):
+        if not isinstance(raw, dict):
+            continue
+        attempt = cast(Mapping[str, object], raw)
+        begun = _when(attempt.get("started_at_utc"))
+        if begun is None or begun < since:
+            continue
+        steps = attempt.get("steps")
+        found: tuple[str, dt.datetime] | None = None
+        for item in cast(list[object], steps) if isinstance(steps, list) else []:
+            if not isinstance(item, dict):
+                continue
+            step = cast(Mapping[str, object], item)
+            at = _when(step.get("at_utc"))
+            if at is not None and (found is None or at >= found[1]):
+                found = (str(step.get("step")), at)
+        return found
+    return None
+
+
+def _missing_book(f: Facts, local: dt.datetime) -> tuple[Action, str] | None:
+    """``("restart", why)`` for a running session stalled before its book, else ``None``.
+
+    alpha-engine-config-I15808: today's order book absent, the session running
+    for :data:`EARLY_STALL_AFTER`, no step at or past the book on its progress
+    record, no watch written since it began, and no progress for
+    :data:`EARLY_STALL_AFTER`.
+    """
+    if not f.session.running or f.book != "absent" or not f.progress_readable:
+        return None
+    if _finished(f) is not None:
+        return None
+    started = _started(f.session)
+    if started is None or started.astimezone(NEW_YORK).date() != local.date():
+        return None
+    if f.now - started < EARLY_STALL_AFTER:
+        return None
+    watched = _when(None if f.watch is None else f.watch.get("updated_at_utc"))
+    if watched is not None and watched >= started:
+        return None  # the watch is written after the book: past the start-up
+    reached = last_progress(f.progress, started)
+    if reached is not None and reached[0] == BOOK_SAVED:
+        return None  # the book step ran; a book it could not write is its own page
+    moved = started if reached is None else max(reached[1], started)
+    if f.now - moved < EARLY_STALL_AFTER:
+        return None
+    minutes = int((f.now - moved).total_seconds() // 60)
+    where = (
+        "no start-up step is on its progress record (the pinned venv build or the "
+        "process start did not finish)"
+        if reached is None
+        else f"its last start-up step was {reached[0]} at {_hm(reached[1])} ET"
+    )
+    return (
+        "restart",
+        f"the session started at {_hm(started)} ET and has written no order book for "
+        f"today; {where}, {minutes} minutes ago",
+    )
+
+
 def _problem(f: Facts, local: dt.datetime, last: dt.datetime) -> tuple[Action, str] | Decision:
     """``(restart|start, why)`` for a dead or stalled session, else the Decision that ends it.
 
@@ -444,7 +561,10 @@ def decide(f: Facts) -> Decision:
     close = dt.datetime.combine(local.date(), session_close_et(local.date()), tzinfo=NEW_YORK)
     last_at = close - WINDOW_CLOSE_BEFORE
     last = last_at.time()
-    if not WINDOW_OPEN <= local.time() <= last:
+    # A running session with no book is judged from 09:31, ahead of the window
+    # (alpha-engine-config-I15808); every gate below still applies to it.
+    early = _missing_book(f, local) if EARLY_OPEN <= local.time() <= last else None
+    if early is None and not WINDOW_OPEN <= local.time() <= last:
         # Outside the restart window a held session is still announced, from
         # the session's own start to the close (alpha-engine-config-I14646).
         page = _held_page(f, local, last_at) if PAGE_OPEN <= local.time() < close.time() else None
@@ -453,7 +573,7 @@ def decide(f: Facts) -> Decision:
         return Decision(
             "none", f"{local:%H:%M} ET is outside the {WINDOW_OPEN:%H:%M}-{last:%H:%M} ET window"
         )
-    found = _problem(f, local, last_at)
+    found = early if early is not None else _problem(f, local, last_at)
     if isinstance(found, Decision):
         return found
     action, why = found
@@ -541,6 +661,36 @@ def stop_requested(session: Unit, run: Runner = _run) -> bool | None:
     if proc.returncode != 0:
         return None
     return any(line.startswith("Stopping ") for line in proc.stdout.splitlines())
+
+
+def journal_tail(run: Runner = _run) -> tuple[str | None, str]:
+    """``(text, "")`` of the session unit's last :data:`JOURNAL_LINES` lines, or ``(None, why)``.
+
+    Read through ``sudo -n``, as :func:`stop_requested` reads it. The same
+    unit's journal is what the failure page already carries, unredacted.
+    """
+    argv = ["sudo", "-n", "journalctl", "--unit", SESSION_UNIT, "--lines", str(JOURNAL_LINES)]
+    proc = run([*argv, "--output", "short-iso", "--no-pager"])
+    if proc.returncode != 0:
+        return None, f"journalctl exited {proc.returncode}: {proc.stderr.strip()[:120]}"
+    return proc.stdout, ""
+
+
+def save_journal(store: Store, *, now: dt.datetime, run: Runner = _run) -> str:
+    """Copy the session's journal tail to the store; say where, or why not. Never raises."""
+    day = previous_trading_day(now.astimezone(NEW_YORK).date()).isoformat()
+    key = journal_key(day, now)
+    text, why = journal_tail(run)
+    if text is None:
+        return f"its journal tail was not saved ({why})"
+    try:
+        store.put_text(key, text)
+    except Exception as exc:  # noqa: BLE001 -- the restart is the deliverable; see below
+        # Failure mode swallowed: the journal copy could not be written. Why
+        # the deliverable survives: the restart does not depend on it. Recording
+        # surface: the restart notice's reason, which says it was not saved.
+        return f"its journal tail was not saved ({type(exc).__name__}: {str(exc)[:120]})"
+    return f"its last {JOURNAL_LINES} journal lines are saved at {key}"
 
 
 def read_kill_switch(store: Store, day: str) -> Gate:
@@ -640,6 +790,8 @@ def gather(store: Store, *, now: dt.datetime, state: State, run: Runner = _run) 
     session = session_state(run)
     watch, _ = store.read(f"{ENTRY_WATCH_PREFIX}{day}.json")
     record, _ = store.read(f"{RUNS_PREFIX}{day}/run.json")
+    book, book_reason = store.read(f"{ORDER_BOOK_PREFIX}{day}.json")
+    progress, progress_reason = store.read(progress_key(day))
     return Facts(
         now=now,
         session=session,
@@ -652,7 +804,20 @@ def gather(store: Store, *, now: dt.datetime, state: State, run: Runner = _run) 
         restarts=restarts_used(state),
         reported=frozenset(state.reported),
         held_retries=held_retries_used(state),
+        book=_book_state(book, book_reason),
+        progress=progress,
+        progress_readable=progress_reason is None or progress_reason in _ABSENT,
     )
+
+
+#: What a GET of an absent key returns to the trader's role, which has no ListBucket.
+_ABSENT = ("AccessDenied", "403")
+
+
+def _book_state(doc: Doc | None, reason: str | None) -> BookState:
+    if doc is not None:
+        return "present"
+    return "absent" if reason is None or reason in _ABSENT else "unreadable"
 
 
 # --- messages -------------------------------------------------------------------
@@ -793,8 +958,12 @@ def act(
     run: Runner = _run,
     send: Callable[..., bool],
     command: str,
+    store: Store | None = None,
 ) -> Outcome:
-    """Carry out one decision; sends at most one message."""
+    """Carry out one decision; sends at most one message.
+
+    ``store`` is where a restart or start first saves the session's journal tail.
+    """
     if d.action in ("none", "wait"):
         return Outcome(d)
     if d.action == "recovered":
@@ -849,6 +1018,8 @@ def act(
         entry["kind"] = HELD_RETRY
     state.restarts.append(entry)
     save_state(state_path, state)
+    if store is not None and d.action in ("restart", "start"):
+        d = Decision(d.action, f"{d.reason}; {save_journal(store, now=now, run=run)}")
     result = run(["sudo", "-n", SYSTEMCTL, verb, "--no-block", SESSION_UNIT])
     if result.returncode != 0:
         d = Decision(
@@ -891,7 +1062,16 @@ def tick(
     if not is_trading_day(local.date()):
         return Outcome(Decision("none", f"{local.date()} is not an NYSE session"))
     d = decide(gather(store, now=now, state=state, run=run))
-    return act(d, now=now, state=state, state_path=state_path, run=run, send=send, command=command)
+    return act(
+        d,
+        now=now,
+        state=state,
+        state_path=state_path,
+        run=run,
+        send=send,
+        command=command,
+        store=store,
+    )
 
 
 def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> int:
@@ -923,7 +1103,18 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
     return 0
 
 
-__all__ = ["Decision", "Facts", "decide", "gather", "held_reason", "main", "message", "tick"]
+__all__ = [
+    "Decision",
+    "Facts",
+    "decide",
+    "gather",
+    "held_reason",
+    "last_progress",
+    "main",
+    "message",
+    "save_journal",
+    "tick",
+]
 
 
 if __name__ == "__main__":
