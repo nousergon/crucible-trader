@@ -250,10 +250,16 @@ CI_ENFORCE_FROM = dt.date(2026, 12, 14)
 #: carrying a `deferred` executor parameter). A PR that implements one moves it
 #: to :data:`IMPLEMENTED_RULES`; a ruling that excludes or supersedes one
 #: drops it here in the same change as the record.
+#:
+#: Dropped by Brian's rulings of 2026-12-03:
+#:
+#: * ``research_exit_signal``: superseded by v2's own exits, the daily re-rank
+#:   and the -2% negative-alpha forced exit (alpha-engine-config-I15336, A).
+#: * ``expectancy_derisk_gate``: excluded for now. The live-results producer is
+#:   built first and the sizing rule is decided once weeks of figures exist
+#:   (alpha-engine-config-I15338, C).
 OWED_RULES: frozenset[str] = frozenset(
     {
-        "research_exit_signal",
-        "expectancy_derisk_gate",
         "stance_caps",
     }
 )

@@ -198,6 +198,18 @@ def _as_et(stamp: str) -> str | None:
     return instant.astimezone(_ET).strftime("%Y-%m-%d %H:%M ET")
 
 
+def _session_date(stamp: str) -> str | None:
+    """The exchange-clock date the book was written on, which is the session it
+    trades; None when ``stamp`` is unparseable or has no zone.
+
+    ``trading_day`` names the decision day whose close the book was solved on,
+    the day BEFORE the session, so a reader shown only that date took the day's
+    book for yesterday's (Brian 2026-12-09, alpha-engine-config-I15802).
+    """
+    built = _as_et(stamp)
+    return None if built is None else built[:10]
+
+
 def order_book_key(trading_day: str) -> str:
     dt.date.fromisoformat(trading_day)  # raises on anything but an ISO day
     return f"{ORDER_BOOKS_PREFIX}{trading_day}.json"
@@ -350,6 +362,9 @@ def order_book_document(
         "written_at_utc": written_at_utc,
         # The same instant on the exchange's clock, for a reader (the console).
         "built_at_et": _as_et(written_at_utc),
+        # The session this book trades (the ET date it was written on), for a
+        # reader: `trading_day` is the decision day before it.
+        "session_date": _session_date(written_at_utc),
         "turnover_one_way_pct": round(book.turnover_one_way_ratio * 100.0, 3),
         # What the optimizer solved and under which settings
         # (`construction.optimizer_record`); None from a book that has none.

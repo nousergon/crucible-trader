@@ -70,6 +70,14 @@ from crucible_trader.intraday_resolve import Resolver
 from crucible_trader.kill_switch import BrokerControl, assert_trading_permitted, utcnow
 from crucible_trader.order_book import held_sessions_from_order_books, record_order_book
 from crucible_trader.paper_smoke import RunningWheelMismatchError, running_wheel_disagreement
+from crucible_trader.session_progress import (
+    BOOK_CONSTRUCTED,
+    BOOK_SAVED,
+    HARD_RISK_WRITTEN,
+    INPUTS_READ,
+    Progress,
+    no_progress,
+)
 from crucible_trader.sign_of_life import Planner, apply_sign_of_life
 from crucible_trader.sign_of_life import metric_record as sign_of_life_metric
 from crucible_trader.v1_rules_guard import enforce_v1_rules
@@ -100,6 +108,7 @@ def session_cycle(
     rules_guard: Callable[[RunContext], object] = enforce_v1_rules,
     hard_risk_facts: BrokerFacts | None = None,
     wheel_check: Callable[[Store, str], str | None] | None = None,
+    progress: Progress = no_progress,
 ) -> dict[str, Any]:
     """Run one trading session's decision and orders. Raises on every refusal.
 
@@ -110,6 +119,9 @@ def session_cycle(
     ``wheel_check`` is the start-of-session running-wheel check. ``None`` (prod)
     is `running_wheel_disagreement` (the trader pin); a staging session passes
     `staging_running_wheel_disagreement` (the staging store's release pointer).
+
+    ``progress`` marks each start-up step as it is reached
+    (`crucible_trader.session_progress`, alpha-engine-config-I15808).
     """
     check = running_wheel_disagreement if wheel_check is None else wheel_check
     disagreement = check(ctx.store, installed_version)
@@ -122,6 +134,7 @@ def session_cycle(
     decision, _ = enforce_hold_book(ctx, contract.feed, broker, clock=clock)
     if decision.hold:
         assert_trading_permitted(ctx.store, day)  # raises: the hold covers this day
+    progress(INPUTS_READ)
 
     extra: dict[str, HardRiskInputs] = {}
     if hard_risk_facts is not None:
@@ -138,6 +151,7 @@ def session_cycle(
         held_sessions=held_sessions,
         **extra,
     )
+    progress(BOOK_CONSTRUCTED)
     ctx.record_metric(book.metric)
     cut = getattr(book, "hard_risk", None)
     if cut is not None:
@@ -148,6 +162,7 @@ def session_cycle(
             json.dumps(cut.to_document(), indent=2, sort_keys=True).encode("utf-8"),
             HARD_RISK_SCHEMA_VERSION,
         )
+        progress(HARD_RISK_WRITTEN)
 
     def save_order_book() -> None:
         # The day's order book, saved before any order is sent so the record of
@@ -211,6 +226,7 @@ def session_cycle(
         save_order_book()
         raise
     save_order_book()
+    progress(BOOK_SAVED)
 
     sent = 0
     for batch in enforce_precedence(batches, cut):

@@ -48,3 +48,68 @@ def test_nothing_in_the_script_turns_routing_on() -> None:
     assert "CRUCIBLE_TRADER_ORDER_ROUTING=" not in text.replace(
         "CRUCIBLE_TRADER_ORDER_ROUTING=ib_paper is set", ""
     )
+
+
+# -- the work dir outlives the entry point (alpha-engine-config-I15808) -------------
+
+_BEGIN = "# --- run-and-clean"
+_END = "# --- end run-and-clean"
+
+#: A stand-in entry point: on SIGTERM it takes a moment to shut down (as Python
+#: does), then records whether the work dir -- its venv -- was still there.
+_CHILD = """
+import os, pathlib, signal, sys, time
+work, seen = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+def stop(*_):
+    time.sleep(0.5)
+    seen.write_text(str(work.is_dir()))
+    sys.exit(143)
+signal.signal(signal.SIGTERM, stop)
+(seen.parent / "ready").write_text("1")
+time.sleep(30)
+sys.exit(7)
+"""
+
+
+def _harness(tmp_path: pathlib.Path, child_exit: str | None = None) -> pathlib.Path:
+    text = SCRIPT.read_text(encoding="utf-8")
+    block = text[text.index(_BEGIN) : text.index(_END)]
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "child.py").write_text(_CHILD)
+    command = (
+        f'run_child python3 "{tmp_path}/child.py" "$work" "{tmp_path}/seen"'
+        if child_exit is None
+        else f"run_child python3 -c 'import sys; sys.exit({child_exit})'"
+    )
+    harness = tmp_path / "harness.sh"
+    harness.write_text(f'set -euo pipefail\nwork="{work}"\n{block}\n{command}\n')
+    return harness
+
+
+def test_a_signalled_session_keeps_its_venv_until_the_entry_point_has_exited(tmp_path) -> None:
+    import signal
+    import time
+
+    proc = subprocess.Popen(["bash", str(_harness(tmp_path))])
+    deadline = time.monotonic() + 20
+    while not (tmp_path / "ready").exists():
+        assert time.monotonic() < deadline, "the stand-in entry point never started"
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)  # what a watchdog restart sends the unit
+
+    assert proc.wait(timeout=20) == 143
+    assert (tmp_path / "seen").read_text() == "True"  # the venv was there throughout
+    assert not (tmp_path / "work").exists()  # and is removed once the entry point exited
+
+
+def test_the_entry_points_own_status_is_the_scripts(tmp_path) -> None:
+    proc = subprocess.run(["bash", str(_harness(tmp_path, "3"))], check=False)
+    assert proc.returncode == 3
+    assert not (tmp_path / "work").exists()
+
+
+def test_the_entry_point_runs_as_a_waited_child() -> None:
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "trap 'rm -rf \"$work\"' EXIT" not in text
+    assert 'run_child "$work/venv/bin/python"' in text

@@ -53,6 +53,7 @@ from crucible_trader.order_router import (
     build_router,
 )
 from crucible_trader.paper_smoke import RunningWheelMismatchError
+from crucible_trader.session_progress import progress_key
 from crucible_trader.simulated_broker import (
     SIMULATED_FILLS_SCHEMA_VERSION,
     SimulatedFillsRefusedError,
@@ -343,6 +344,7 @@ class TestTheJob:
         monkeypatch.setattr(module, "construct_target_book", _construct)
         router = LiveRouter()
         opened: list = []
+        marks: list[str] = []
 
         run_daily_session(
             store,
@@ -353,8 +355,17 @@ class TestTheJob:
             clock=lambda: NOW,
             run_mode="live",
             router_factory=lambda config, **kw: router,
+            progress=marks.append,
         )
 
+        # alpha-engine-config-I15808: every start-up step, in order.
+        assert marks == [
+            "gateway_connected",
+            "account_read",
+            "inputs_read",
+            "book_constructed",
+            "book_saved",
+        ]
         assert opened == []
         assert router.closed == 1
         evidence = json.loads(store.get_bytes(TRADER_EVIDENCE_KEY))
@@ -395,6 +406,15 @@ class TestTheEntryPoint:
         assert ib.connected_with["readonly"] is True
         assert said[-1].endswith("shadow session filed")
         assert not store.exists(TRADER_EVIDENCE_KEY)
+        # alpha-engine-config-I15808: the held session's progress record, keyed by
+        # the day the run binds to, stops at the step before the missing inputs.
+        progress = json.loads(store.get_bytes(progress_key(BOUND)))
+        (attempt,) = progress["attempts"]
+        assert [s["step"] for s in attempt["steps"]] == [
+            "started",
+            "gateway_connected",
+            "account_read",
+        ]
 
     def test_a_routed_entry_point_says_so(self, store, monkeypatch) -> None:
         ib = FakeIB()
