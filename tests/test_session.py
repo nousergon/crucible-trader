@@ -144,6 +144,26 @@ def test_a_clear_session_constructs_and_sends_every_batch(store) -> None:
     ]
 
 
+def test_each_start_up_step_is_marked_as_it_is_reached(store) -> None:
+    """alpha-engine-config-I15808: a stall names its step from the progress record."""
+    ib, marks = FakeIB(), []
+    ctx = ctx_for(store, "trader.session")
+    session_cycle(
+        ctx,
+        broker=IbBrokerControl(ib, FakeSdk(ib)),
+        router=Router(),
+        installed_version=VERSION,
+        previous_weights=None,
+        clock=ib.clock,
+        contract_resolver=_contract(HEALTHY),
+        construct=lambda store_, **kw: SimpleNamespace(
+            s_champion="s:arm:def", metric={"name": "portfolio_construction"}, alpha_bench=None
+        ),
+        progress=marks.append,
+    )
+    assert marks == ["inputs_read", "book_constructed", "book_saved"]
+
+
 @pytest.mark.parametrize("mode", ["flatten", "freeze"])
 def test_a_fired_kill_switch_sends_no_order(store, mode) -> None:
     _halt(store, mode, day="2026-09-01")  # persistent modes halt every later day too

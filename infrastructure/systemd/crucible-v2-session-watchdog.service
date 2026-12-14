@@ -4,7 +4,10 @@ Description=Restart a dead or stalled v2 trading session the same day (alpha-eng
 # restarts alpha-engine-trader-session.service when, between 09:45 ET and ten
 # minutes before the close, it has failed (no stop request in its journal) or
 # never started, or it is running but its entry/exit watch has not written for
-# 15 minutes; and today's session has not finished. A rerun adopts every order
+# 15 minutes; and today's session has not finished. From 09:31 it also restarts
+# a running session that has written no order book and whose start-up progress
+# record has not moved for 6 minutes, after saving the session's last 200
+# journal lines to the store (alpha-engine-config-I15808). A rerun adopts every order
 # already at the broker and never resends one (crucible-trader order_router).
 #
 # It never restarts a session an operator stopped (a clean stop, or a stop

@@ -45,7 +45,49 @@ done
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+# --- run-and-clean (alpha-engine-config-I15808) ---------------------------------
+# The work dir holds the venv the entry point runs from, so it is removed only
+# after that process has exited. Until 2026-12-09 the EXIT trap removed it the
+# moment this shell was signalled: a watchdog restart's SIGTERM reached bash
+# and Python together, bash ran the trap while Python was still shutting down,
+# and the dying process failed on files the trap had just deleted (a misleading
+# `run_manifest.v2.json missing` traceback on the failure page). Now the entry
+# point runs as a child this shell waits on; a TERM, INT or HUP is forwarded to
+# it, and the work dir goes only once the child has been reaped.
+child=""
+cleanup_work() {
+  if [[ -n "$child" ]]; then
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+    child=""
+  fi
+  rm -rf "$work"
+}
+forward_signal() {
+  if [[ -n "$child" ]]; then
+    kill -"$1" "$child" 2>/dev/null || true
+  fi
+}
+trap cleanup_work EXIT
+trap 'forward_signal TERM' TERM
+trap 'forward_signal INT' INT
+trap 'forward_signal HUP' HUP
+# Run "$@" as the child and exit with its own status. A wait interrupted by a
+# forwarded signal returns early (128+n), so it waits again until the child
+# has really exited.
+run_child() {
+  "$@" &
+  child=$!
+  local status=0
+  wait "$child" || status=$?
+  while kill -0 "$child" 2>/dev/null; do
+    status=0
+    wait "$child" || status=$?
+  done
+  child=""
+  exit "$status"
+}
+# --- end run-and-clean -----------------------------------------------------------
 
 wheel="$(uv run --frozen --project "$repo" python - "$work" <<'PY'
 import hashlib, os, sys
@@ -93,6 +135,6 @@ uv pip install --quiet --python "$work/venv/bin/python" --no-deps "$repo"
 # answer. crucible's own job boxes export the same value
 # (nous-ergon-ops crucible-v2.yaml, alpha-engine-config-I10454).
 export CRUCIBLE_CODE_SHA="$pinned_sha"
-"$work/venv/bin/python" -c \
+run_child "$work/venv/bin/python" -c \
   'import importlib, sys; sys.exit(importlib.import_module("crucible_trader." + sys.argv[1]).main(sys.argv[2:]))' \
   "$module" "$@"

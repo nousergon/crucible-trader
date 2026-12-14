@@ -478,6 +478,7 @@ def test_a_book_without_an_optimizer_block_writes_null() -> None:
 def test_the_book_carries_reader_facing_percentages_and_an_exchange_clock_build_time() -> None:
     doc = order_book_document(_book(), previous_weights=None, written_at_utc="2026-11-13T14:32:14Z")
     assert doc["built_at_et"] == "2026-11-13 09:32 ET"
+    assert doc["session_date"] == "2026-11-13"
     assert doc["summary"]["cash_weight_pct"] == round(doc["summary"]["cash_weight"] * 100, 3)
     assert doc["turnover_one_way_pct"] == round(doc["turnover_one_way_ratio"] * 100, 3)
 
@@ -486,6 +487,13 @@ def test_the_book_carries_reader_facing_percentages_and_an_exchange_clock_build_
 def test_an_unreadable_or_zoneless_build_time_reads_null(stamp) -> None:
     doc = order_book_document(_book(), previous_weights=None, written_at_utc=stamp)
     assert doc["built_at_et"] is None
+    assert doc["session_date"] is None
+
+
+def test_the_session_date_is_the_exchange_day_the_book_was_written() -> None:
+    # 12-09's book, solved on the 12-08 close and written at 09:54 ET on 12-09.
+    doc = order_book_document(_book(), previous_weights=None, written_at_utc="2026-12-09T14:54:05Z")
+    assert doc["session_date"] == "2026-12-09"
 
 
 def test_a_resize_the_plan_left_inside_the_band_reads_as_the_shares_held() -> None:

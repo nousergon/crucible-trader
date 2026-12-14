@@ -51,17 +51,35 @@ trader unit. It refuses to connect on any id the trader's env file uses.
 its daily cap cannot hold it back. A marker per day and kind makes a second run
 the same day send nothing. The process exits non-zero only when the message was
 not delivered, which pages through ``alpha-engine-trader-failed@``.
+
+**The open's follow-up** (alpha-engine-config-I15808). Brian 2026-12-09: the
+09:40 open said "❌ No order book" and "❌ Entry/exit watch has written nothing
+yet"; the book was written at 09:54 with one buy held for its trigger, and
+nothing told him. An open notice with a ❌ on a line the store alone can
+re-check (:data:`RECHECKABLE`: predictions, order book, entry/exit watch) leaves
+a record of those lines beside its marker. The five-minute release-alert pass
+(:mod:`crucible_trader.box.release_alert`) calls :func:`follow_up_open`: the
+first time all of those lines read ✅ it sends ONE "Market OPEN update" in the
+open's format to the same topic, with a push (a recovery from a failure the
+open pushed), saying when the book was built and whether that was LATE (after
+:data:`BOOK_DUE_BY`), the orders it plans, and which wait on their triggers
+and when the rule forces them. Its own per-day marker kind (``open-update``)
+keeps a rerun or restart silent. A day that never recovers gets no follow-up:
+the session watchdog and the close own that. The lines that need the broker
+or systemd (gateway, session, code) are not re-checked here: this pass holds
+no IB client id of its own, and those failures have their own pages.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import re
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, cast
 from zoneinfo import ZoneInfo
@@ -712,6 +730,85 @@ def render_open(f: OpenFacts) -> tuple[str, str]:
     return _finish(_headline("OPEN", f.today), open_checks(f), OPEN_AUTO_FIX)
 
 
+# --- the open's follow-up -------------------------------------------------------
+
+#: The open's lines the store alone answers, by name: what a later pass re-reads.
+RECHECKABLE: Mapping[str, Callable[[OpenFacts], Check]] = {
+    "predictions": _predictions_check,
+    "book": _book_check,
+    "watch": _watch_check,
+}
+#: The market opens here; a book is due within its first minutes.
+MARKET_OPEN = dt.time(9, 30)
+#: A book written after this New York time is LATE.
+BOOK_DUE_BY = dt.time(9, 35)
+#: The most waiting orders named on the follow-up; the rest read "+N more".
+MAX_NAMED = 10
+
+
+def recheckable_failures(f: OpenFacts) -> list[str]:
+    """The :data:`RECHECKABLE` lines that are ❌ on ``f``, by name."""
+    return [name for name, check in RECHECKABLE.items() if check(f).mark == "fail"]
+
+
+def _late(f: OpenFacts) -> str | None:
+    """``LATE (24 min after the 09:30 open, due by 09:35 ET)``, or ``None`` when on time."""
+    written = _when(None if f.book is None else f.book.get("written_at_utc"))
+    if written is None:
+        return None
+    local = written.astimezone(_NEW_YORK)
+    if local.time() <= BOOK_DUE_BY:
+        return None
+    opened = dt.datetime.combine(local.date(), MARKET_OPEN, _NEW_YORK)
+    minutes = int((local - opened).total_seconds() // 60)
+    return f"LATE ({minutes} min after the {MARKET_OPEN:%H:%M} open, due by {BOOK_DUE_BY:%H:%M} ET)"
+
+
+def _waiting_check(f: OpenFacts) -> Check:
+    entries = _docs(f.watch, "entries")
+    waiting = [e for e in entries if e.get("status") == "waiting"]
+    sent = sum(1 for e in entries if e.get("status") in ("sent", "triggered"))
+    already = f"; {sent} already sent" if sent else ""
+    if not waiting:
+        return _ok(f"Nothing waiting on a trigger{already}")
+    named = [
+        f"{'SELL' if e.get('side') == 'sell' else 'BUY'} {_plain(e.get('symbol'))} "
+        f"{_shares(_num(e, 'quantity'))}"
+        for e in waiting[:MAX_NAMED]
+    ]
+    if len(waiting) > MAX_NAMED:
+        named.append(f"+{len(waiting) - MAX_NAMED} more")
+    schedule = _sub(f.watch, "schedule")
+    graduated = _when(schedule.get("graduated_at"))
+    expires = _when(schedule.get("expires_at"))
+    rule = [
+        *([f"graduated window from {_et(graduated)}"] if graduated is not None else []),
+        *([f"forced by {_et(expires)}"] if expires is not None else []),
+    ]
+    when = f" — {', '.join(rule)}" if rule else ""
+    its = "its trigger" if len(waiting) == 1 else "their triggers"
+    return _ok(
+        f"{_plural(len(waiting), 'order')} waiting on {its}: {', '.join(named)}{when}{already}"
+    )
+
+
+def render_open_update(f: OpenFacts) -> str:
+    """The follow-up: the re-checked lines now ✅, lateness, and what waits on a trigger.
+
+    A late book says so in the headline and on the order book's line.
+    """
+    late = _late(f)
+    checks = [check(f) for check in RECHECKABLE.values()]
+    if late is not None:
+        checks = [
+            replace(c, text=f"{c.text} — {late}") if check is _book_check else c
+            for check, c in zip(RECHECKABLE.values(), checks, strict=True)
+        ]
+    state = "OPEN update" if late is None else "OPEN update, book LATE"
+    text, _ = _finish(_headline(state, f.today), [*checks, _waiting_check(f)], INFORMATIONAL)
+    return text
+
+
 # --- the close ----------------------------------------------------------------
 
 
@@ -924,7 +1021,10 @@ def _finish(headline: str, checks: Sequence[Check], auto_fix: str) -> tuple[str,
 
 @dataclass(frozen=True)
 class Outcome:
-    """``sent``, ``already_sent``, ``not_a_trading_day`` or ``failed``."""
+    """``sent``, ``already_sent``, ``not_a_trading_day`` or ``failed``.
+
+    :func:`follow_up_open` adds ``nothing_to_follow`` and ``waiting``.
+    """
 
     outcome: str
     reason: str
@@ -944,6 +1044,26 @@ def gather_open(
     broker: Callable[..., Broker] = read_broker,
     boot_pull_log: Path = BOOT_PULL_LOG,
 ) -> OpenFacts:
+    boot_pull = unit_state(BOOT_PULL_UNIT, run)
+    pulled_badly = boot_pull.active != "activating" and boot_pull.result != "success"
+    return replace(
+        gather_store(store, now=now),
+        session=unit_state(SESSION_UNIT, run),
+        gateway=unit_state(GATEWAY_UNIT, run),
+        broker=broker(env, client_id, want_orders=True),
+        boot=booted_at(run),
+        boot_pull=boot_pull,
+        executor_sha=executor_sha(run),
+        executor_on_main=executor_on_main(run) if pulled_badly else None,
+        boot_pull_failed=boot_pull_failures(boot_pull_log) if pulled_badly else None,
+    )
+
+
+def gather_store(store: Store, *, now: dt.datetime) -> OpenFacts:
+    """The open's facts from the v2 store alone; systemd and the broker left unread.
+
+    Enough for the :data:`RECHECKABLE` lines; the others would read as unknown.
+    """
     today = now.astimezone(_NEW_YORK).date()
     day = previous_trading_day(today).isoformat()
     unreadable: list[str] = []
@@ -958,23 +1078,16 @@ def gather_open(
         docs[name], reason, stamps[name] = _read_stamped(store, key)
         if reason is not None:
             unreadable.append(f"{key} ({reason[:80]})")
-    boot_pull = unit_state(BOOT_PULL_UNIT, run)
-    pulled_badly = boot_pull.active != "activating" and boot_pull.result != "success"
     return OpenFacts(
         today=today.isoformat(),
         day=day,
-        session=unit_state(SESSION_UNIT, run),
-        gateway=unit_state(GATEWAY_UNIT, run),
-        broker=broker(env, client_id, want_orders=True),
+        session=Unit(),
+        gateway=Unit(),
+        broker=Broker(error="not read"),
         book=docs["book"],
         watch=docs["watch"],
         run=docs["run"],
         now=now,
-        boot=booted_at(run),
-        boot_pull=boot_pull,
-        executor_sha=executor_sha(run),
-        executor_on_main=executor_on_main(run) if pulled_badly else None,
-        boot_pull_failed=boot_pull_failures(boot_pull_log) if pulled_badly else None,
         predictions=docs["predictions"],
         predictions_at=stamps["predictions"],
         unreadable=tuple(unreadable),
@@ -1035,18 +1148,19 @@ def notify(
     marker = sent_dir / f"{kind}-{today.isoformat()}"
     if marker.exists():
         return Outcome("already_sent", f"the {kind} notice for {today} was sent already")
+    failed: list[str] = []
     if kind == "open":
-        text, auto_fix = render_open(
-            gather_open(
-                store,
-                env,
-                now=now,
-                client_id=client_id,
-                run=run,
-                broker=broker,
-                boot_pull_log=boot_pull_log,
-            )
+        facts = gather_open(
+            store,
+            env,
+            now=now,
+            client_id=client_id,
+            run=run,
+            broker=broker,
+            boot_pull_log=boot_pull_log,
         )
+        text, auto_fix = render_open(facts)
+        failed = recheckable_failures(facts)
     else:
         text, auto_fix = render_close(
             gather_close(store, env, now=now, client_id=client_id, run=run, broker=broker)
@@ -1055,7 +1169,56 @@ def notify(
         return Outcome("failed", f"the {kind} notice for {today} was not delivered")
     sent_dir.mkdir(parents=True, exist_ok=True)
     marker.write_text(f"{now.astimezone(dt.UTC).isoformat()}\n")
+    if failed:
+        # What a later pass re-checks (follow_up_open); written after delivery,
+        # so an open that never went out is never followed up.
+        _failed_record(sent_dir, today).write_text(json.dumps({"failed": failed}) + "\n")
     return Outcome("sent", f"the {kind} notice for {today} was sent")
+
+
+def _failed_record(sent_dir: Path, today: dt.date) -> Path:
+    return sent_dir / f"open-failed-{today.isoformat()}.json"
+
+
+def follow_up_open(
+    store: Store,
+    *,
+    now: dt.datetime,
+    send: Callable[..., bool] = send_trading_notice,
+    sent_dir: Path = SENT_DIR,
+) -> Outcome:
+    """Send the open's one follow-up once every line it re-checks reads ✅.
+
+    Outcomes: ``sent``, ``already_sent``, ``not_a_trading_day``, ``nothing_to_follow``
+    (no open went out today with a re-checkable ❌), ``waiting`` (not recovered
+    yet), or ``failed`` (the record is unreadable, or the follow-up was not
+    delivered; nothing is marked, so the next pass retries).
+    """
+    today = now.astimezone(_NEW_YORK).date()
+    if not is_trading_day(today):
+        return Outcome("not_a_trading_day", f"{today} is not an NYSE session")
+    marker = sent_dir / f"open-update-{today.isoformat()}"
+    if marker.exists():
+        return Outcome("already_sent", f"the open follow-up for {today} was sent already")
+    record = _failed_record(sent_dir, today)
+    try:
+        raw: object = json.loads(record.read_text())
+    except FileNotFoundError:
+        return Outcome("nothing_to_follow", f"no open notice for {today} with a re-checkable ❌")
+    except (OSError, ValueError) as exc:
+        return Outcome("failed", f"{record} unreadable ({type(exc).__name__}); nothing sent")
+    failed = cast(dict[str, object], raw).get("failed") if isinstance(raw, dict) else None
+    if not isinstance(failed, list) or not failed:
+        return Outcome("failed", f"{record} has no 'failed' list; nothing sent")
+    facts = gather_store(store, now=now)
+    still = recheckable_failures(facts)
+    if still or facts.unreadable:
+        what = ", ".join([*still, *facts.unreadable])
+        return Outcome("waiting", f"the open's lines have not recovered yet ({what})")
+    if not send(render_open_update(facts), auto_fix=INFORMATIONAL):
+        return Outcome("failed", f"the open follow-up for {today} was not delivered")
+    marker.write_text(f"{now.astimezone(dt.UTC).isoformat()}\n")
+    return Outcome("sent", f"the open follow-up for {today} was sent")
 
 
 def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> int:
@@ -1088,11 +1251,13 @@ __all__ = [
     "OpenFacts",
     "Outcome",
     "close_checks",
+    "follow_up_open",
     "open_checks",
     "main",
     "notify",
     "render_close",
     "render_open",
+    "render_open_update",
 ]
 
 
