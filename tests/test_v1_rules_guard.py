@@ -43,8 +43,8 @@ from crucible_trader.v1_rules_guard import (
 
 REPO = Path(__file__).resolve().parents[1]
 BEFORE = dt.date(2026, 11, 20)
-ENFORCE = dt.date(2026, 12, 14)
-AFTER = dt.date(2026, 12, 15)
+ENFORCE = dt.date(2026, 12, 21)
+AFTER = dt.date(2026, 12, 22)
 HOLD_BOOK = IMPLEMENTED_RULES["hold_book_safeguard"]
 
 
@@ -189,7 +189,7 @@ class TestParse:
     def _raw(self, **change) -> bytes:
         document = {
             "schema_version": "v1_trading_rules.v1",
-            "enforce_from": "2026-12-14",
+            "enforce_from": "2026-12-21",
             "rules": _settled_rules(),
         }
         document.update(change)
