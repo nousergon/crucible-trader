@@ -213,6 +213,16 @@ IMPLEMENTED_RULES: Mapping[str, Implementation] = {
             "::test_a_resize_inside_the_engines_band_is_not_traded"
         ),
     ),
+    # alpha-engine-config-I15097: the gap stop re-checked on every 60 s poll until
+    # the expiry, not only at the session start (crucible-trader#143). Moved from
+    # OWED_RULES; its declared limits are in `gap_stop`'s docstring.
+    "gap_stop_intraday": Implementation(
+        location="crucible-trader:crucible_trader/gap_stop.py:IntradayGapWatch.poll",
+        test=(
+            "crucible-trader:tests/test_gap_stop.py"
+            "::test_a_held_name_that_gaps_at_11_is_sold_whole_on_that_poll"
+        ),
+    ),
 }
 
 
@@ -234,9 +244,6 @@ CI_ENFORCE_FROM = dt.date(2026, 12, 21)
 #: to :data:`IMPLEMENTED_RULES`; a ruling that excludes or supersedes one
 #: drops it here in the same change as the record.
 #:
-#: ``gap_stop_intraday`` stays owed: crucible-trader#143 checks the gap once, at
-#: the session start; v1 polled it every 60 s all day.
-#:
 #: Dropped by Brian's rulings of 2026-12-03:
 #:
 #: * ``research_exit_signal``: superseded by v2's own exits, the daily re-rank
@@ -246,7 +253,6 @@ CI_ENFORCE_FROM = dt.date(2026, 12, 21)
 #:   (alpha-engine-config-I15338, C).
 OWED_RULES: frozenset[str] = frozenset(
     {
-        "gap_stop_intraday",
         "intraday_resolve",
         "stance_caps",
     }
