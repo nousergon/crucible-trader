@@ -32,8 +32,9 @@ the run's ``v1_trading_rules_outstanding`` metric (status ``BREACH``, or
 ERROR, and the session trades.
 
 **What enforces it is CI, from a date.** The private record carries
-``enforce_from`` (2026-12-14; first 2026-11-30, moved by Brian's ruling on
-alpha-engine-config-I15096 for the five rules still owed). From that date:
+``enforce_from`` (2026-12-21; first 2026-11-30, moved to 2026-12-14 by Brian's
+ruling on alpha-engine-config-I15096 and to 2026-12-21 by his ruling on
+alpha-engine-config-I16110 for the rules still owed). From that date:
 
 * this repository's `tests/test_v1_rules_guard.py` fails while
   :data:`OWED_RULES` is non-empty, so every trader PR and `main` go red until
@@ -243,8 +244,10 @@ class RulesRecordError(ValueError):
 #: :data:`OWED_RULES` is non-empty. Mirrors the private record's
 #: ``enforce_from``; moving it later weakens a guard (red line 3). Moved from
 #: 2026-11-30 to 2026-12-14 by Brian (alpha-engine-config-I15096, 2026-12-02)
-#: while the sweep builds the five rules left in OWED_RULES.
-CI_ENFORCE_FROM = dt.date(2026, 12, 14)
+#: while the sweep builds the five rules left in OWED_RULES, then to 2026-12-21
+#: by Brian (alpha-engine-config-I16110 option A, 2026-12-14) for the three
+#: still owed on 12-14: intraday gap stop, same-day redeploy, stance caps.
+CI_ENFORCE_FROM = dt.date(2026, 12, 21)
 
 #: The money-path v1 rules the private record still owes (`pending`, or
 #: carrying a `deferred` executor parameter). A PR that implements one moves it
