@@ -111,6 +111,8 @@ def test_the_first_pass_that_sees_the_book_sends_once(tmp_path: Path) -> None:
     assert out.outcome == "sent" and not out.failed
     ((text, auto_fix),) = sent.calls
     assert auto_fix == INFORMATIONAL
+    assert sent.kwargs[-1]["severity"] == "info"
+    assert sent.kwargs[-1]["source"] == "crucible-executor/v2-market-alert"
     lines = text.splitlines()
     assert lines[0] == "*Market OPEN update, book LATE — v2 trading day 2026-11-11 (Wed)*"
     assert (

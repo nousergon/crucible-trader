@@ -198,9 +198,11 @@ class _Sent:
     def __init__(self, ok: bool = True) -> None:
         self.ok = ok
         self.calls: list[tuple[str, str]] = []
+        self.kwargs: list[dict[str, Any]] = []
 
-    def __call__(self, text: str, *, auto_fix: str) -> bool:
+    def __call__(self, text: str, *, auto_fix: str, **kwargs: Any) -> bool:
         self.calls.append((text, auto_fix))
+        self.kwargs.append(kwargs)
         return self.ok
 
 
@@ -652,13 +654,25 @@ def test_a_healthy_market_notice_is_silent_and_one_with_a_failed_check_pushes(
     """alpha-engine-config-I14071: routine OPEN/CLOSED notices were recorded as warnings."""
     from crucible_trader.box import market_alert as ma
 
-    calls: list[bool] = []
+    calls: list[dict[str, object]] = []
 
-    def fake(text: str, *, auto_fix: str, silent: bool = False) -> bool:
-        calls.append(silent)
+    def fake(
+        text: str,
+        *,
+        auto_fix: str,
+        silent: bool = False,
+        severity: str = "warning",
+        source: str = "",
+    ) -> bool:
+        calls.append(
+            {"silent": silent, "severity": severity, "source": source, "auto_fix": auto_fix}
+        )
         return True
 
     monkeypatch.setattr(ma, "send_trading_notice", fake)
     assert ma.send_market_notice("m", auto_fix=ma.INFORMATIONAL) is True
     assert ma.send_market_notice("m", auto_fix="the watchdog restarts it") is True
-    assert calls == [True, False]
+    assert [(c["silent"], c["severity"], c["source"]) for c in calls] == [
+        (True, "info", "crucible-executor/v2-market-alert"),
+        (False, "warning", "crucible-executor/v2-market-alert"),
+    ]

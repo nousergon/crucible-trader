@@ -55,7 +55,11 @@ from pathlib import Path
 from typing import BinaryIO, Protocol, cast
 from zoneinfo import ZoneInfo
 
-from crucible_trader.box.notify import send_daemon_status, send_trade_alert
+from crucible_trader.box.notify import (
+    SESSION_SUMMARY_SOURCE,
+    send_daemon_status,
+    send_trade_alert,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -479,6 +483,18 @@ def _order_lines(shortfall: Mapping[str, object] | None, orders: list[Doc]) -> l
     return lines
 
 
+def _summary_severity(run: Mapping[str, object], *, unreadable: str | None) -> str:
+    """``info`` for a healthy session summary; any failure stays ``warning``."""
+    if (
+        run.get("status") != "ok"
+        or unreadable is not None
+        or _held_reason(run) is not None
+        or (order_book_line(run) or "").startswith("*ORDER BOOK FAILED*")
+    ):
+        return "warning"
+    return "info"
+
+
 @dataclass(frozen=True)
 class Outcome:
     """What one alert run delivered, and whether it must page."""
@@ -494,7 +510,15 @@ class Outcome:
         return not self.summary_delivered or self.run_unreadable or self.fills_unreadable
 
 
-def _status_once(status: Callable[..., bool], text: str, *, day: str, state_dir: Path) -> bool:
+def _status_once(
+    status: Callable[..., bool],
+    text: str,
+    *,
+    day: str,
+    state_dir: Path,
+    severity: str,
+    source: str = SESSION_SUMMARY_SOURCE,
+) -> bool:
     """Send a session status once per day and condition.
 
     The condition is the whole message (day, verdict, reason, order counts): a
@@ -513,7 +537,7 @@ def _status_once(status: Callable[..., bool], text: str, *, day: str, state_dir:
             return True
     except OSError:
         logger.warning("v2 trade alert: cannot read %s; sending", marker, exc_info=True)
-    delivered = bool(status(text, essential=True))
+    delivered = bool(status(text, essential=True, severity=severity, source=source))
     if delivered:
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
@@ -624,6 +648,7 @@ def run_alerts(
             "check the broker. The unit's own failure page carries its journal.",
             day=today,
             state_dir=state,
+            severity="warning",
         )
         return Outcome(int(bool(ok)), bool(ok))
     day = newest[0]
@@ -638,6 +663,7 @@ def run_alerts(
             "then start alpha-engine-v2-trade-alert.service within 3 hours of the session.",
             day=day,
             state_dir=state,
+            severity="warning",
         )
         return Outcome(int(bool(ok)), bool(ok), run_unreadable=True)
     # A failed run is read too when it FILED its orders before failing (the
@@ -673,7 +699,11 @@ def run_alerts(
         )
         sent += int(bool(ok))
     delivered = _status_once(
-        status, summarize(day, run, shortfall, unreadable=unreadable), day=day, state_dir=state
+        status,
+        summarize(day, run, shortfall, unreadable=unreadable),
+        day=day,
+        state_dir=state,
+        severity=_summary_severity(run, unreadable=unreadable),
     )
     return Outcome(sent + int(delivered), delivered, fills_unreadable=unreadable is not None)
 

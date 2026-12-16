@@ -139,6 +139,7 @@ from krepis.telegram import brief_alert
 from krepis.trading_calendar import is_trading_day, previous_trading_day, session_close_et
 
 from crucible_trader.box.market_alert import CONSOLE_URL, ENTRY_WATCH_PREFIX, SESSION_UNIT, Unit
+from crucible_trader.box.notify import SESSION_WATCHDOG_SOURCE, send_trading_notice
 from crucible_trader.box.trade_alert import (
     ORDER_BOOK_PREFIX,
     RUNS_PREFIX,
@@ -974,7 +975,12 @@ def act(
             held_retries=held_retries_used(state),
             command=command,
         )
-        delivered = send(text, auto_fix=auto_fix)
+        delivered = send(
+            text,
+            auto_fix=auto_fix,
+            severity="warning",
+            source=SESSION_WATCHDOG_SOURCE,
+        )
         if delivered:
             # Clearing the down report is what makes this once: the next tick
             # sees nothing to announce, and a later death is announced afresh.
@@ -992,7 +998,12 @@ def act(
             held_retries=held_retries_used(state),
             command=command,
         )
-        delivered = send(text, auto_fix=auto_fix)
+        delivered = send(
+            text,
+            auto_fix=auto_fix,
+            severity="warning",
+            source=SESSION_WATCHDOG_SOURCE,
+        )
         if delivered:
             state.reported.append(d.report)
             save_state(state_path, state)
@@ -1010,7 +1021,15 @@ def act(
             held_retries=held_retries_used(state),
             command=command,
         )
-        return Outcome(d, send(text, auto_fix=auto_fix))
+        return Outcome(
+            d,
+            send(
+                text,
+                auto_fix=auto_fix,
+                severity="warning",
+                source=SESSION_WATCHDOG_SOURCE,
+            ),
+        )
     # restart / start / retry_held: the attempt counts against its cap whether or not it took.
     verb = "restart" if d.action == "restart" else "start"
     entry = {"at": now.astimezone(dt.UTC).isoformat(), "why": d.reason}
@@ -1039,7 +1058,12 @@ def act(
         held_retries=held_retries_used(state),
         command=command,
     )
-    delivered = send(text, auto_fix=auto_fix)
+    delivered = send(
+        text,
+        auto_fix=auto_fix,
+        severity="warning",
+        source=SESSION_WATCHDOG_SOURCE,
+    )
     if delivered and d.action == "retry_held" and HELD not in state.reported:
         # This retry's notice announced the held day: no separate page follows.
         state.reported.append(HELD)
@@ -1076,8 +1100,6 @@ def tick(
 
 def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> int:
     """``python -m crucible_trader.box.session_watchdog``."""
-    from crucible_trader.box.notify import send_trading_notice
-
     args = list(sys.argv[1:] if argv is None else argv)
     if args:
         print(f"usage: v2_session_watchdog; got {args!r}", file=sys.stderr)

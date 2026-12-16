@@ -561,7 +561,7 @@ class _Sends:
         self.ok = ok
         self.sent: list[tuple[str, str]] = []
 
-    def __call__(self, text: str, *, auto_fix: str) -> bool:
+    def __call__(self, text: str, *, auto_fix: str, **_kwargs: object) -> bool:
         self.sent.append((text, auto_fix))
         return self.ok
 
