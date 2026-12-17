@@ -2,7 +2,7 @@
 read-only view that cannot place an order.
 
 `alpha-engine-config-I10649` (the trader smoke) and `-I10650` (the kill switch
-and its drill) both open a broker session. Four properties live here so
+and its drill) both open a broker session. Five properties live here so
 neither re-derives them:
 
 1. **"The broker session has expired" is a different failure from "the trader is
@@ -36,6 +36,14 @@ neither re-derives them:
    attribute -- `placeOrder`, `cancelOrder`, `reqGlobalCancel` -- raises
    :class:`OrderRefusedError`. The connect itself also asks the gateway for a
    `readonly` API session, so a bypass would be refused twice.
+5. **A retired gateway build is named as itself.** When IB stops accepting the
+   installed gateway build, IBC's login shows "... is no longer supported" and
+   the API port never opens -- which, read by uptime alone, looks like an
+   expired session (2026-12-17, alpha-engine-config-I16299). So a port that
+   never opened first reads the newest log in :attr:`GatewayAddress.ibc_log_dir`
+   (:func:`retired_build_in_ibc_log`); when it shows that dialog the reason
+   carries :data:`RETIRED_BUILD_STEP` instead of the re-login step. The read
+   never raises: any failure falls back to the uptime classification.
 
 The SDK is `ib_async` (the maintained successor of `ib_insync`, which the v1
 executor used), declared as this package's `ib` extra and imported lazily so the
@@ -74,6 +82,7 @@ CLIENT_ID_VAR = "CRUCIBLE_TRADER_IB_CLIENT_ID"
 MASTER_CLIENT_ID_VAR = "CRUCIBLE_TRADER_IB_MASTER_CLIENT_ID"
 READY_DEADLINE_VAR = "CRUCIBLE_TRADER_IB_READY_DEADLINE_S"
 BOOT_GRACE_VAR = "CRUCIBLE_TRADER_IB_BOOT_GRACE_S"
+IBC_LOG_DIR_VAR = "CRUCIBLE_TRADER_IBC_LOG_DIR"
 
 #: Seconds :func:`connect` waits for the gateway's API port to listen before it
 #: stops waiting. Sized for a cold boot: the gateway container starts with the
@@ -124,6 +133,27 @@ REAUTH_STEP = (
 )
 
 
+#: Where IBC writes one log per gateway start on the trader box. Overridable
+#: through :data:`IBC_LOG_DIR_VAR`; a wrong directory only loses the cause
+#: naming, never reaches a gateway.
+IBC_LOG_DIR = Path("/home/ec2-user/ibc/logs")
+
+#: The login dialog text IBC logs when IB refuses the installed gateway build
+#: ("The version of the application you are running, 1044.1g, is no longer
+#: supported. Please download the current version...", 2026-12-17).
+RETIRED_BUILD_TEXT = "is no longer supported"
+
+#: Read at most this many bytes from the end of the newest IBC log.
+IBC_LOG_TAIL_BYTES = 512 * 1024
+
+#: The human step when IBC logged a retired build. The script lives in
+#: crucible-executor, which owns the gateway install on the trader box.
+RETIRED_BUILD_STEP = (
+    "HUMAN ACTION: IB retired this gateway build: run infrastructure/upgrade-ibgateway.sh "
+    "(crucible-executor) on the trader box, then re-run this job."
+)
+
+
 class BrokerSessionUnavailableError(RuntimeError):
     """No authenticated paper gateway session. A human action, not a defect."""
 
@@ -154,6 +184,8 @@ class GatewayAddress:
     ready_deadline_s: float = READY_DEADLINE_S
     #: How long after boot a failed connect is read as a boot race.
     boot_grace_s: float = BOOT_GRACE_S
+    #: Where IBC writes its logs, read only to name a retired gateway build.
+    ibc_log_dir: Path = IBC_LOG_DIR
 
     @classmethod
     def from_env(
@@ -182,12 +214,14 @@ class GatewayAddress:
                 (BOOT_GRACE_VAR, BOOT_GRACE_S),
             )
         }
+        log_dir = (source.get(IBC_LOG_DIR_VAR) or "").strip()
         return cls(
             values[HOST_VAR],
             port,
             client_id,
             ready_deadline_s=timing[READY_DEADLINE_VAR],
             boot_grace_s=timing[BOOT_GRACE_VAR],
+            ibc_log_dir=Path(log_dir) if log_dir else IBC_LOG_DIR,
         )
 
 
@@ -272,6 +306,47 @@ def wait_for_port(
         if remaining <= 0:
             return False
         sleep(min(poll_s, remaining))
+
+
+def retired_build_in_ibc_log(log_dir: Path) -> bool:
+    """True when the newest file in ``log_dir`` shows IB's "no longer supported"
+    login dialog (:data:`RETIRED_BUILD_TEXT`) in its last
+    :data:`IBC_LOG_TAIL_BYTES`.
+
+    Never raises: a missing directory, an empty one, an unreadable file or any
+    other error is False, so naming the cause can never mask the failure being
+    reported.
+    """
+    try:
+        logs = [p for p in log_dir.iterdir() if p.is_file()]
+        if not logs:
+            return False
+        newest = max(logs, key=lambda p: p.stat().st_mtime)
+        with newest.open("rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, size - IBC_LOG_TAIL_BYTES))
+            tail = fh.read().decode("utf-8", errors="replace")
+        return RETIRED_BUILD_TEXT in tail
+    except Exception:  # cause naming is best effort; fall back to the uptime reading
+        return False
+
+
+def _port_never_opened(
+    address: GatewayAddress, what: str, uptime_s: float | None
+) -> BrokerSessionUnavailableError:
+    """Classify a gateway whose API port never opened.
+
+    A retired build is checked first and wins over the boot-race reading too:
+    re-running the job on the same build would fail the same way.
+    """
+    if retired_build_in_ibc_log(address.ibc_log_dir):
+        up = "unknown" if uptime_s is None else f"{uptime_s:.0f}s"
+        return BrokerSessionUnavailableError(
+            f"{SESSION_UNAVAILABLE_PREFIX}: {what} (box uptime {up}); the newest IBC log in "
+            f"{address.ibc_log_dir} shows IB's {RETIRED_BUILD_TEXT!r} login dialog. "
+            f"{RETIRED_BUILD_STEP}"
+        )
+    return _unavailable(address, what, uptime_s)
 
 
 def _unavailable(
@@ -382,7 +457,9 @@ def connect(
     connect, and an account-less session are read as no session -- classified
     by box uptime into :class:`GatewayNotReadyError` or the expired-session
     :class:`BrokerSessionUnavailableError` (see :func:`_attempt_session` for
-    what counts as a failed API connect). Inside the boot grace a failed API
+    what counts as a failed API connect). A port that never listened is first
+    checked for a retired gateway build (:func:`retired_build_in_ibc_log`),
+    which names the upgrade instead. Inside the boot grace a failed API
     connect or an account-less session is retried every :data:`READY_POLL_S`
     until ``address.ready_deadline_s`` after this call started (never sleeping
     past it), disconnecting the failed session first; past the grace, or with
@@ -397,7 +474,7 @@ def connect(
     where = f"the gateway at {address.host}:{address.port}"
     start = monotonic()
     if not wait_for_port(address, probe=probe, sleep=sleep, monotonic=monotonic):
-        raise _unavailable(
+        raise _port_never_opened(
             address,
             f"{where} did not open its API port within {address.ready_deadline_s:.0f}s",
             uptime(),

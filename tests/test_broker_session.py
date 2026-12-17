@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
+import os
 import socket
 import sys
+from pathlib import Path
 
 import pytest
 from conftest import LONG_UPTIME_S
@@ -14,9 +17,11 @@ from crucible_trader.broker_session import (
     CONNECT_TIMEOUT_S,
     GATEWAY_NOT_READY_PREFIX,
     IB_ERROR_PAPER_DISCLAIMER,
+    IBC_LOG_DIR,
     READY_DEADLINE_S,
     READY_POLL_S,
     REAUTH_STEP,
+    RETIRED_BUILD_STEP,
     SESSION_UNAVAILABLE_PREFIX,
     BrokerSessionUnavailableError,
     BrokerSettingsError,
@@ -29,6 +34,7 @@ from crucible_trader.broker_session import (
     master_address_from_env,
     port_listening,
     read_uptime_s,
+    retired_build_in_ibc_log,
     wait_for_port,
 )
 
@@ -279,6 +285,109 @@ class TestBootRace:
         assert not isinstance(raised.value, GatewayNotReadyError)
         assert str(raised.value).startswith(SESSION_UNAVAILABLE_PREFIX)
         assert REAUTH_STEP in str(raised.value)
+
+
+#: The IBC login dialog of the 2026-12-17 failure (alpha-engine-config-I16299).
+RETIRED_DIALOG = (
+    "IBC: detected dialog entitled: Login; event=Opened\n"
+    "IBC: The version of the application you are running, 1044.1g, is no longer "
+    "supported. Please download the current version...\n"
+)
+
+
+def _ibc_log(log_dir: Path, name: str, text: str, mtime: float) -> Path:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path = log_dir / name
+    path.write_text(text)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def _closed_port_raise(log_dir: Path, *, uptime_s: float | None) -> BaseException:
+    """What :func:`connect` raises for a port that never opened."""
+    clock = FakeMonotonic()
+    ib = FakeIB()
+    with pytest.raises(BrokerSessionUnavailableError) as raised:
+        connect(
+            dataclasses.replace(ADDRESS, ibc_log_dir=log_dir),
+            readonly=True,
+            sdk_loader=FakeSdk(ib),
+            probe=Port(float("inf")),
+            uptime=lambda: uptime_s,
+            sleep=clock.sleep,
+            monotonic=clock,
+        )
+    assert ib.connected_with is None
+    return raised.value
+
+
+def _closed_port_error(log_dir: Path, *, uptime_s: float | None) -> str:
+    return str(_closed_port_raise(log_dir, uptime_s=uptime_s))
+
+
+class TestRetiredBuild:
+    """alpha-engine-config-I16299: IB retired gateway build 1044 on 2026-12-15, the
+    port never opened, and the page said "re-authenticate", which was wrong."""
+
+    def test_the_dialog_in_the_newest_ibc_log_names_the_upgrade(self, tmp_path) -> None:
+        _ibc_log(tmp_path, "ibc-old.txt", "IBC: Login completed\n", 1_000.0)
+        _ibc_log(tmp_path, "ibc-new.txt", RETIRED_DIALOG, 2_000.0)
+        message = _closed_port_error(tmp_path, uptime_s=LONG_UPTIME_S)
+        assert message.startswith(SESSION_UNAVAILABLE_PREFIX)
+        assert RETIRED_BUILD_STEP in message
+        assert "upgrade-ibgateway.sh" in message and "re-authenticate" not in message
+
+    def test_a_retired_build_on_a_fresh_box_is_not_read_as_a_boot_race(self, tmp_path) -> None:
+        _ibc_log(tmp_path, "ibc.txt", RETIRED_DIALOG, 2_000.0)
+        raised = _closed_port_raise(tmp_path, uptime_s=120.0)
+        # Re-running on the same build fails the same way, so not "still starting".
+        assert not isinstance(raised, GatewayNotReadyError)
+        assert RETIRED_BUILD_STEP in str(raised)
+
+    def test_the_dialog_only_in_an_older_log_is_the_reauth_step(self, tmp_path) -> None:
+        _ibc_log(tmp_path, "ibc-old.txt", RETIRED_DIALOG, 1_000.0)
+        _ibc_log(tmp_path, "ibc-new.txt", "IBC: Login dialog opened\n", 2_000.0)
+        message = _closed_port_error(tmp_path, uptime_s=LONG_UPTIME_S)
+        assert REAUTH_STEP in message and RETIRED_BUILD_STEP not in message
+
+    def test_no_log_dir_falls_back_to_the_reauth_step(self, tmp_path) -> None:
+        message = _closed_port_error(tmp_path / "absent", uptime_s=LONG_UPTIME_S)
+        assert REAUTH_STEP in message and RETIRED_BUILD_STEP not in message
+
+    def test_an_unreadable_log_falls_back_to_the_reauth_step(self, tmp_path, monkeypatch) -> None:
+        _ibc_log(tmp_path, "ibc.txt", RETIRED_DIALOG, 2_000.0)
+
+        def unreadable(self, *args, **kwargs):
+            raise PermissionError(13, "Permission denied", str(self))
+
+        # Patched rather than chmod 000, which root (a CI container) reads anyway.
+        monkeypatch.setattr(Path, "open", unreadable)
+        assert retired_build_in_ibc_log(tmp_path) is False
+        message = _closed_port_error(tmp_path, uptime_s=LONG_UPTIME_S)
+        assert REAUTH_STEP in message and RETIRED_BUILD_STEP not in message
+
+    def test_an_empty_log_dir_or_a_log_dir_that_is_a_file_is_false(self, tmp_path) -> None:
+        assert retired_build_in_ibc_log(tmp_path) is False
+        not_a_dir = _ibc_log(tmp_path, "ibc.txt", RETIRED_DIALOG, 2_000.0)
+        assert retired_build_in_ibc_log(not_a_dir) is False
+
+    def test_a_refused_api_connect_is_not_checked_against_the_log(self, tmp_path) -> None:
+        # The port opened, so the build was accepted: the dialog is not this failure.
+        _ibc_log(tmp_path, "ibc.txt", RETIRED_DIALOG, 2_000.0)
+        with pytest.raises(BrokerSessionUnavailableError) as raised:
+            connect(
+                dataclasses.replace(ADDRESS, ibc_log_dir=tmp_path),
+                readonly=True,
+                sdk_loader=FakeSdk(FakeIB(connect_error=ConnectionRefusedError("refused"))),
+                probe=Port(0),
+                uptime=lambda: LONG_UPTIME_S,
+            )
+        assert REAUTH_STEP in str(raised.value)
+
+    def test_the_log_dir_is_configured_from_the_environment(self) -> None:
+        assert GatewayAddress.from_env(ENV).ibc_log_dir == IBC_LOG_DIR
+        env = {**ENV, "CRUCIBLE_TRADER_IBC_LOG_DIR": " /srv/ibc/logs "}
+        assert GatewayAddress.from_env(env).ibc_log_dir == Path("/srv/ibc/logs")
 
 
 class TestConnect:
