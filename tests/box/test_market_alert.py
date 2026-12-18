@@ -451,7 +451,7 @@ def test_a_held_session_is_named_at_the_open(tmp_path: Path) -> None:
     ((text, _),) = sent.calls
     lines = _lines(text)
     assert "❌ No predictions for 2026-11-10" in lines
-    assert "❌ No order book for 2026-11-10" in lines
+    assert "⏳ No order book for 2026-11-10 (watchdog page due at 09:35 ET)" in lines
     assert "❌ Trading session HELD and placed no order: no feed" in lines
 
 
@@ -466,11 +466,19 @@ def test_a_live_account_on_the_gateway_is_a_cross_and_no_account_id_is_printed(
     assert "DU" not in text
 
 
-def test_an_unreadable_document_is_a_cross_not_an_absence(tmp_path: Path) -> None:
-    store = _store({}, denied=[f"crucible/trader/order_books/{DAY}.json"])
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_the_open_book_reminder_is_silent_and_tracks_recovery(
+    tmp_path: Path, unreadable: bool
+) -> None:
+    key = f"trader/order_books/{DAY}.json"
+    objects = {name: doc for name, doc in OPEN_DOCS.items() if name != key}
+    store = _store(objects, denied=[f"crucible/{key}"] if unreadable else [])
     _, sent = _notify("open", store, tmp_path, now=OPEN_AT, session=RUNNING)
-    ((text, _),) = sent.calls
-    assert f"❌ Could not read trader/order_books/{DAY}.json (InternalError)" in _lines(text)
+    ((text, auto_fix),) = sent.calls
+    detail = f"Could not read {key} (InternalError)" if unreadable else f"No order book for {DAY}"
+    assert f"⏳ {detail} (watchdog page due at 09:35 ET)" in _lines(text)
+    assert auto_fix == INFORMATIONAL
+    assert m.recheckable_failures(m.gather_store(store, now=OPEN_AT)) == ["book"]
 
 
 # --- the close ----------------------------------------------------------------

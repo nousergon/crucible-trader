@@ -6,8 +6,11 @@ connects to nothing; a failed step exits non-zero, naming the step.
 
 from __future__ import annotations
 
-import socket
-from typing import Any
+import os
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -23,34 +26,111 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_warmup, "load_sdk", lambda: _Sdk)
 
 
-def _refuse_network(*_: Any, **__: Any) -> Any:
+# Substitute the pin/download and package installation boundary. The launcher
+# still constructs the child command and the child imports the real modules.
+_UV = """#!/bin/bash
+set -euo pipefail
+case "$1" in
+  run)
+    if [[ "${@: -2:1}" == "-" ]]; then
+      touch "${@: -1}/crucible.whl"
+      echo "crucible.whl 92cf2e8000000000000000000000000000000000"
+    else
+      cat "${@: -1}"
+    fi
+    ;;
+  export) echo "ib-async==2.1.0" ;;
+  venv)
+    mkdir -p "${@: -1}/bin"
+    cat > "${@: -1}/bin/python" <<'SH'
+#!/bin/bash
+exec "$TEST_PYTHON" "$@"
+SH
+    chmod +x "${@: -1}/bin/python"
+    ;;
+  pip) [[ "$2" == "install" ]] ;;
+  *) exit 99 ;;
+esac
+"""
+
+_CHILD_SETUP = """
+import os
+import socket
+from crucible_trader import session_warmup
+
+def refuse_connection(*args, **kwargs):
     raise AssertionError("the warm-up opened a connection")
 
+socket.create_connection = refuse_connection
+socket.socket.connect = refuse_connection
+socket.socket.connect_ex = refuse_connection
 
-@pytest.mark.usefixtures("sdk")
-def test_a_good_venv_says_ok_and_connects_to_nothing(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(socket, "create_connection", _refuse_network)
-    monkeypatch.setattr(socket.socket, "connect", _refuse_network)
-    monkeypatch.setenv("CRUCIBLE_CODE_SHA", "92cf2e8" + "0" * 33)
-    assert session_warmup.main([]) == 0
-    out = capsys.readouterr().out
-    assert out == "session warm-up: ok; crucible release 92cf2e800000, ib_async 2.1.0\n"
-
-
-def test_a_missing_broker_sdk_fails_naming_the_step(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    def missing() -> Any:
+def load_sdk():
+    if os.environ["TEST_WARMUP_FAILURE"] == "sdk":
         raise ModuleNotFoundError("No module named 'ib_async'")
+    return type("SDK", (), {"__version__": "2.1.0"})
 
-    monkeypatch.setattr(session_warmup, "load_sdk", missing)
-    assert session_warmup.main([]) == 1
-    assert capsys.readouterr().err == (
-        "session warm-up: FAILED at the broker SDK (the ib extra): "
-        "ModuleNotFoundError: No module named 'ib_async'\n"
-    )
+def missing_schema():
+    raise FileNotFoundError("run_manifest.v2.json")
+
+session_warmup.load_sdk = load_sdk
+if os.environ["TEST_WARMUP_FAILURE"] == "schema":
+    session_warmup.load_schema = missing_schema
+"""
+
+
+@pytest.fixture
+def launch_warmup(tmp_path: Path) -> Callable[[str], subprocess.CompletedProcess[str]]:
+    repo = Path(__file__).resolve().parents[1]
+    uv = tmp_path / "uv"
+    uv.write_text(_UV)
+    uv.chmod(0o755)
+    (tmp_path / "sitecustomize.py").write_text(_CHILD_SETUP)
+
+    def launch(failure: str) -> subprocess.CompletedProcess[str]:
+        child = {
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "PYTHONPATH": os.pathsep.join((str(tmp_path), str(repo))),
+            "TEST_PYTHON": sys.executable,
+            "TEST_WARMUP_FAILURE": failure,
+            "CRUCIBLE_TRADER_STORE_URI": tmp_path.as_uri(),
+        }
+        return subprocess.run(
+            ["bash", str(repo / "scripts" / "trader_pinned.sh"), "session_warmup"],
+            env=child,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+
+    return launch
+
+
+def test_the_pinned_warmup_runs_without_a_gateway(
+    launch_warmup: Callable[[str], subprocess.CompletedProcess[str]],
+) -> None:
+    result = launch_warmup("")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "session warm-up: ok; crucible release 92cf2e800000, ib_async 2.1.0\n"
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("sdk", "the broker SDK (the ib extra): ModuleNotFoundError: No module named 'ib_async'"),
+        (
+            "schema",
+            "the run-manifest schema the harness ships: FileNotFoundError: run_manifest.v2.json",
+        ),
+    ],
+)
+def test_the_pinned_warmup_propagates_an_actionable_failure(
+    launch_warmup: Callable[[str], subprocess.CompletedProcess[str]], failure: str, message: str
+) -> None:
+    result = launch_warmup(failure)
+    assert result.returncode == 1, result.stderr
+    assert f"session warm-up: FAILED at {message}" in result.stderr
 
 
 @pytest.mark.usefixtures("sdk")
@@ -60,20 +140,6 @@ def test_a_session_module_that_does_not_import_fails_naming_the_step(
     monkeypatch.setattr(session_warmup, "SESSION_MODULE", "crucible_trader.no_such_module")
     assert session_warmup.main([]) == 1
     assert "FAILED at the session's modules: ModuleNotFoundError" in capsys.readouterr().err
-
-
-@pytest.mark.usefixtures("sdk")
-def test_a_wheel_without_the_manifest_schema_fails_naming_the_step(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The 2026-12-09 failure page named `run_manifest.v2.json missing`."""
-
-    def missing() -> Any:
-        raise FileNotFoundError("run_manifest.v2.json")
-
-    monkeypatch.setattr(session_warmup, "load_schema", missing)
-    assert session_warmup.main([]) == 1
-    assert "FAILED at the run-manifest schema the harness ships" in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("sdk")
