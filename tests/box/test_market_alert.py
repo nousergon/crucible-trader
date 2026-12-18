@@ -65,6 +65,12 @@ class _S3:
 
 
 BOOK = {
+    # The producer's identity fields (crucible_trader.order_book): the decision
+    # day's order_book.v1 book, built for the 2026-11-11 session.
+    "schema_version": "order_book.v1",
+    "trading_day": DAY,
+    "session_date": "2026-11-11",
+    "rows": [],
     "written_at_utc": "2026-11-11T13:41:00Z",
     "stage": "pre_open",
     "summary": {"actions": {"enter": 2, "exit": 1, "increase": 1, "hold": 3, "ineligible": 800}},
@@ -466,19 +472,38 @@ def test_a_live_account_on_the_gateway_is_a_cross_and_no_account_id_is_printed(
     assert "DU" not in text
 
 
-@pytest.mark.parametrize("unreadable", [False, True])
+BOOK_KEY = f"trader/order_books/{DAY}.json"
+
+
+@pytest.mark.parametrize(
+    ("book", "denied", "detail"),
+    [
+        (None, False, f"No order book for {DAY}"),
+        (None, True, f"Could not read {BOOK_KEY} (InternalError)"),
+        ({}, False, f"Order book for {DAY} not usable (not the {DAY} order book)"),
+        (
+            # Filed under today's key, built (late) for the session before it.
+            {**BOOK, "session_date": DAY, "written_at_utc": "2026-11-10T15:41:00Z"},
+            False,
+            f"Order book for {DAY} not usable (it is the book for session {DAY}, not 2026-11-11)",
+        ),
+    ],
+)
 def test_the_open_book_reminder_is_silent_and_tracks_recovery(
-    tmp_path: Path, unreadable: bool
+    tmp_path: Path, book: dict[str, Any] | None, denied: bool, detail: str
 ) -> None:
-    key = f"trader/order_books/{DAY}.json"
-    objects = {name: doc for name, doc in OPEN_DOCS.items() if name != key}
-    store = _store(objects, denied=[f"crucible/{key}"] if unreadable else [])
+    """Only today's book, by the producer's own check, is a ✅ (alpha-engine-config-I15808)."""
+    objects = {name: doc for name, doc in OPEN_DOCS.items() if name != BOOK_KEY}
+    if book is not None:
+        objects[BOOK_KEY] = book
+    store = _store(objects, denied=[f"crucible/{BOOK_KEY}"] if denied else [])
     _, sent = _notify("open", store, tmp_path, now=OPEN_AT, session=RUNNING)
     ((text, auto_fix),) = sent.calls
-    detail = f"Could not read {key} (InternalError)" if unreadable else f"No order book for {DAY}"
     assert f"⏳ {detail} (watchdog page due at 09:35 ET)" in _lines(text)
     assert auto_fix == INFORMATIONAL
-    assert m.recheckable_failures(m.gather_store(store, now=OPEN_AT)) == ["book"]
+    facts = m.gather_store(store, now=OPEN_AT)
+    assert m.recheckable_failures(facts) == ["book"]
+    assert "LATE" not in m.render_open_update(facts)  # a book that is not today's is never late
 
 
 # --- the close ----------------------------------------------------------------

@@ -18,6 +18,7 @@ from crucible_trader.box import market_alert as m
 from crucible_trader.box import release_alert as r
 from tests.box.test_market_alert import (
     _S3,
+    BOOK,
     DAY,
     OPEN_AT,
     PREDICTIONS,
@@ -43,8 +44,13 @@ def _iso(moment: dt.datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _book(written: dt.datetime) -> dict[str, Any]:
-    return {"written_at_utc": _iso(written), "summary": {"actions": {"enter": 1}}}
+def _book(written: dt.datetime, actions: dict[str, int] | None = None) -> dict[str, Any]:
+    """The producer's identity fields and the two the open reads."""
+    return {
+        **{k: BOOK[k] for k in ("schema_version", "trading_day", "session_date", "rows")},
+        "written_at_utc": _iso(written),
+        "summary": {"actions": {"enter": 1} if actions is None else actions},
+    }
 
 
 def _entry(symbol: str, status: str = "waiting", side: str = "buy", qty: int = 75) -> dict:
@@ -149,7 +155,7 @@ def test_a_book_with_no_orders_says_nothing_waits(tmp_path: Path) -> None:
     _failed_open(tmp_path)
     objects = _landed()
     objects[WATCH_KEY] = {**_watch(), "state": "complete"}
-    objects[BOOK_KEY] = {"written_at_utc": _iso(_at(9, 54)), "summary": {"actions": {}}}
+    objects[BOOK_KEY] = _book(_at(9, 54), {})
     _, sent = _follow(tmp_path, objects, _at(9, 55))
     ((text, _),) = sent.calls
     assert "✅ Order book built 09:54 ET — 0 target changes" in text

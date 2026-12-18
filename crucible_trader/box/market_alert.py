@@ -102,6 +102,7 @@ from crucible_trader.box.trade_alert import (
     split_fills,
 )
 from crucible_trader.broker_session import load_sdk
+from crucible_trader.order_book import order_book_session_date
 
 logger = logging.getLogger(__name__)
 
@@ -601,19 +602,52 @@ def _predictions_check(f: OpenFacts) -> Check:
     return _ok(f"Predictions for {f.day} present{when} — {_plural(len(alpha), 'name')}")
 
 
-def _book_check(f: OpenFacts) -> Check:
+def book_problem(doc: Doc, *, day: str, session: dt.date) -> str | None:
+    """Why ``doc``, read at decision ``day``'s book key, is not the order book
+    for ``session``; ``None`` when it is.
+
+    The producer's own check (crucible-trader
+    ``order_book.order_book_session_date``) and its ``session_date`` compared
+    to ``session`` (alpha-engine-config-I15808): ``{}``, a malformed document
+    or a book built for another session is not today's book. The open notice
+    and the session watchdog both judge the book by this.
+    """
+    try:
+        traded = order_book_session_date(doc, day)
+    except ValueError as exc:
+        return str(exc)
+    if traded != session:
+        return f"it is the book for session {traded}, not {session}"
+    return None
+
+
+def _todays_book(f: OpenFacts) -> tuple[Doc | None, str | None]:
+    """``(book, None)`` when ``f.book`` is today's order book, else ``(None, problem)``;
+    ``problem`` is ``None`` too when no document was read."""
     if f.book is None:
+        return None, None
+    problem = book_problem(f.book, day=f.day, session=dt.date.fromisoformat(f.today))
+    return (f.book, None) if problem is None else (None, problem)
+
+
+def _book_check(f: OpenFacts) -> Check:
+    book, problem = _todays_book(f)
+    if problem is not None:
+        return _fail(
+            f"Order book for {f.day} not usable ({_plain(problem)})", _TRADES_LOST, _READ_JOURNAL
+        )
+    if book is None:
         text = (
             f"No order book for {f.day}"
             if f.book_read_error is None
             else f"Could not read {_plain(f.book_read_error)}"
         )
         return _fail(text, _TRADES_LOST, _READ_JOURNAL)
-    actions = _sub(_sub(f.book, "summary"), "actions")
+    actions = _sub(_sub(book, "summary"), "actions")
     counts = [(a, int(_num(actions, a))) for a in _ACTIONS]
     changes = sum(n for _, n in counts)
     detail = ", ".join(f"{n} {a}" for a, n in counts if n)
-    built = _et(_when(f.book.get("written_at_utc")))
+    built = _et(_when(book.get("written_at_utc")))
     text = f"Order book built {built} — {_plural(changes, 'target change')}"
     text += f" ({detail})" if detail else ""
     entries = _docs(f.watch, "entries")
@@ -763,7 +797,8 @@ def recheckable_failures(f: OpenFacts) -> list[str]:
 
 def _late(f: OpenFacts) -> str | None:
     """``LATE (24 min after the 09:30 open, due by 09:35 ET)``, or ``None`` when on time."""
-    written = _when(None if f.book is None else f.book.get("written_at_utc"))
+    book, _ = _todays_book(f)
+    written = _when(None if book is None else book.get("written_at_utc"))
     if written is None:
         return None
     local = written.astimezone(_NEW_YORK)

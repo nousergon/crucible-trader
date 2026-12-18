@@ -37,10 +37,14 @@ reached the book step, and whose last progress (or its start, when it recorded
 none) is :data:`EARLY_STALL_AFTER` old, is restarted at once. It is one more
 reason to restart, never a way past a guard: the kill switch, an operator stop,
 the chain, the neighbours and :data:`MAX_RESTARTS` hold it exactly as they hold
-the others. A book that cannot be read (other than absent), or a progress
-record that cannot be read, does not trigger it; the stale-watch rule still
-applies. The timer fires every five minutes, so a 09:30 start that stalls is
-restarted at the 09:40 tick.
+the others. A document at the book key that is not today's book (below) is
+no book: the session has not written today's, and the progress guards (no
+``book_saved`` step, no watch since the start, no progress for
+:data:`EARLY_STALL_AFTER`) and :data:`MAX_RESTARTS` keep a session that did
+write it from being restarted again. A book whose read failed (other than
+absent), or a progress record that cannot be read, is unknown and does not
+trigger it; the stale-watch rule still applies. The timer fires every five
+minutes, so a 09:30 start that stalls is restarted at the 09:40 tick.
 
 **A book still absent at 09:35 pages** (alpha-engine-config-I15808, Brian's
 ruling of 2026-12-17: the book keeps being built at the open, and a missing one
@@ -51,10 +55,15 @@ says where the session is and what the watchdog does next. A document counts
 as the book only when the producer's own check (crucible-trader
 ``order_book.order_book_session_date``) reads it as the decision day's
 ``order_book.v1`` book and its ``session_date`` is the session being watched:
-``{}``, a malformed document or a book built for another session is unusable,
-never present. A held session keeps its own page, and a session whose run
-record is ok with no book at all is paged by its own ``FAIL`` book metric; a
-completed watch never stands in for the book. The deadline notice is retried
+``{}``, a malformed document or a book built for another session is not
+today's book, so it reads as absent and the page names what the key holds
+(market_alert ``book_problem``, the open notice's own check). A held session
+keeps its own page. A session whose ok run record says its book was NOT
+written (its ``trader_order_book_written`` metric is not ``OK``, or missing)
+is paged by crucible ``alerts.evaluate_order_book`` (``trader.order_book``),
+so it is not paged twice; an ok record that says the book was written while
+none usable is at the key is paged here. A completed watch never stands in
+for the book. The deadline notice is retried
 until delivered, independently of any restart or restart notice. Once a page
 has gone out, a read of today's book that passes that check triggers one
 recovery notice. The 09:40 open checklist reminds readers of an outstanding
@@ -164,6 +173,7 @@ from crucible_trader.box.market_alert import (
     MARKET_OPEN,
     SESSION_UNIT,
     Unit,
+    book_problem,
 )
 from crucible_trader.box.trade_alert import (
     ORDER_BOOK_PREFIX,
@@ -175,7 +185,7 @@ from crucible_trader.box.trade_alert import (
     open_store,
     read_env_file,
 )
-from crucible_trader.order_book import order_book_session_date
+from crucible_trader.order_book import ORDER_BOOK_METRIC
 from crucible_trader.session_progress import BOOK_SAVED, journal_key, progress_key
 
 logger = logging.getLogger(__name__)
@@ -259,8 +269,8 @@ def _run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
 
 #: ``clear``; ``engaged`` (with the reason); ``unreadable`` (read as engaged).
 Gate = tuple[Literal["clear", "engaged", "unreadable"], str]
-#: Today's order book: written and today's, plainly absent, or not usable
-#: (not readable, not an order book, or built for another session).
+#: Today's order book: written and today's; absent (no document, or one that is
+#: not today's book); or unreadable (the read failed, so unknown).
 BookState = Literal["present", "absent", "unreadable"]
 
 
@@ -284,7 +294,8 @@ class Facts:
     #: Today's order book (alpha-engine-config-I15808). The default never
     #: triggers the missing-book rule.
     book: BookState = "present"
-    #: Why an ``unreadable`` book is not usable, for the page.
+    #: What is at the book key instead of today's book, for the page; empty
+    #: when nothing is.
     book_problem: str = ""
     #: The session's start-up progress record, ``None`` when absent.
     progress: Doc | None = None
@@ -495,7 +506,8 @@ def _missing_book(f: Facts, local: dt.datetime) -> tuple[Action, str] | None:
     return (
         "restart",
         f"the session started at {_hm(started)} ET and has written no order book for "
-        f"today; {where}, {minutes} minutes ago",
+        f"today{f' (the book key holds: {f.book_problem})' if f.book_problem else ''}; "
+        f"{where}, {minutes} minutes ago",
     )
 
 
@@ -518,6 +530,23 @@ def _where(f: Facts, local: dt.datetime) -> str:
     return f"the session is running since {_hm(started)} ET; {step}"
 
 
+def _book_write_failed(run: Doc | None) -> bool:
+    """Whether an ok run record says the session did not write its order book.
+
+    Exactly what crucible ``alerts.evaluate_order_book`` pages on: an ok
+    manifest whose ``trader_order_book_written`` row is not ``OK``, or absent.
+    """
+    if run is None or run.get("status") != "ok":
+        return False
+    metrics = run.get("metrics")
+    for raw in cast(list[object], metrics) if isinstance(metrics, list) else []:
+        if isinstance(raw, dict):
+            metric = cast(Mapping[str, object], raw)
+            if metric.get("name") == ORDER_BOOK_METRIC:
+                return metric.get("status") != "OK"
+    return True
+
+
 def decide_book(f: Facts) -> Decision | None:
     """Decide the book deadline notice independently of session remediation."""
     local = f.now.astimezone(NEW_YORK)
@@ -535,15 +564,15 @@ def decide_book(f: Facts) -> Decision | None:
         return None
     if BOOK_ABSENT in f.reported or held_reason(f.run) is not None:
         return None
-    if f.book == "absent" and f.run is not None and f.run.get("status") == "ok":
-        return None  # finished without writing it: its own FAIL book metric reports that
+    if _book_write_failed(f.run):
+        return None  # crucible alerts.evaluate_order_book pages this (trader.order_book)
     state, detail = f.kill_switch
     auto_fix = (
         f"none: the kill switch is {state} ({detail}), so the watchdog does not restart it"
         if state != "clear"
         else SESSION_WATCHDOG_AUTO_FIX
     )
-    book = "is absent" if f.book == "absent" else f"is not usable ({f.book_problem})"
+    book = f"is not usable ({f.book_problem})" if f.book_problem else "is absent"
     return Decision(
         "page_book",
         f"at {_hm(f.now)} ET today's order book {book}, due by {BOOK_DUE_BY:%H:%M} ET; "
@@ -921,19 +950,15 @@ def _book_state(
 ) -> tuple[BookState, str]:
     """``(state, problem)`` of the document at the decision ``day``'s book key.
 
-    ``present`` only for ``day``'s order book built for ``session``, by the
-    producer's own check (:func:`order_book_session_date`)."""
+    ``present`` only for ``day``'s order book built for ``session``
+    (:func:`book_problem`, the open notice's check); any other document is
+    ``absent``, with what it is."""
     if doc is None:
         if reason is None or reason in _ABSENT:
             return "absent", ""
         return "unreadable", f"the read failed: {reason}"
-    try:
-        traded = order_book_session_date(doc, day)
-    except ValueError as exc:
-        return "unreadable", str(exc)
-    if traded != session:
-        return "unreadable", f"it is the book for session {traded}, not {session}"
-    return "present", ""
+    problem = book_problem(doc, day=day, session=session)
+    return ("present", "") if problem is None else ("absent", problem)
 
 
 # --- messages -------------------------------------------------------------------

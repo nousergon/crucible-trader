@@ -19,7 +19,7 @@ from order_book_fixture import target_book
 from crucible_trader.box import session_watchdog as w
 from crucible_trader.box.market_alert import Unit
 from crucible_trader.box.trade_alert import Store
-from crucible_trader.order_book import order_book_document
+from crucible_trader.order_book import ORDER_BOOK_METRIC, order_book_document
 
 NY = ZoneInfo("America/New_York")
 TODAY = dt.date(2026, 11, 11)  # Wednesday; the session serves Tuesday 2026-11-10
@@ -1216,7 +1216,11 @@ def test_the_page_says_the_kill_switch_holds_the_restart() -> None:
         {"now": _at(9, 34)},  # before the book is due
         {"book": "present"},
         {"reported": frozenset({w.BOOK_ABSENT})},  # once a day
-        {"run": {"status": "ok"}},  # a done day: the harness pages a book it did not keep
+        # A done day whose record says the book was not written: crucible
+        # alerts.evaluate_order_book pages that (trader.order_book), as it
+        # does a record with no book row at all.
+        {"run": {"status": "ok"}},
+        {"run": {"status": "ok", "metrics": ["x", {"name": ORDER_BOOK_METRIC, "status": "FAIL"}]}},
         {"run": HELD_RUN},  # a held day: the held page owns it
         {"now": _at(15, 51)},  # after the last restart: the close notice owns the day
         {"now": _at(9, 35, dt.date(2026, 11, 26))},  # Thanksgiving: no session
@@ -1247,6 +1251,27 @@ def test_failed_remediation_at_the_deadline_still_pages(
         assert "session restart failed" in sends.sent[1][0]
     state = w.load_state(tmp_path / f"{TODAY}.json")
     assert state.reported == [w.BOOK_ABSENT] and w.restarts_used(state) == 1
+
+
+def test_an_ok_run_that_says_its_book_was_written_still_pages_a_missing_book() -> None:
+    """Nothing else pages this: the harness's book alarm reads the same OK row."""
+    run = {"status": "ok", "metrics": [{"name": ORDER_BOOK_METRIC, "status": "OK"}]}
+    d = w.decide_book(_due(run=run))
+    assert d is not None and d.action == "page_book"
+
+
+def test_a_book_key_holding_another_sessions_book_is_no_book_for_the_early_restart(
+    tmp_path: Path,
+) -> None:
+    """The session has not written today's book; the progress guards still hold."""
+    box, sends = _Box(dict(RUNNING.props)), _Sends()
+    store = _store({BOOK_KEY: OTHER_SESSION_BOOK})
+    outcome = w.tick(store, now=_at(9, 40), run=box, send=sends, state_dir=tmp_path, command=CMD)
+    assert outcome.decision.action == "restart" and len(box.actions) == 1
+    assert (
+        "has written no order book for today (the book key holds: it is the book for session "
+        "2026-11-10, not 2026-11-11)" in outcome.decision.reason
+    )
 
 
 def test_inside_the_window_a_quiet_tick_pages_the_missing_book() -> None:
