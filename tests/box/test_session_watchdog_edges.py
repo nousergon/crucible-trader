@@ -124,4 +124,4 @@ def test_main_ticks_in_the_window_and_fails_on_an_undelivered_notice(
     assert "us-test-1" in seen["command"] and "placeholder-id" in seen["command"]
     with caplog.at_level("WARNING"):
         assert w.main([], now=_at(10, 0)) == 1
-    assert "the start notice was not delivered" in caplog.text
+    assert "one or more notices were not delivered" in caplog.text

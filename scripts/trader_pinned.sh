@@ -4,6 +4,7 @@
 #
 #   scripts/trader_pinned.sh daily_session [--run-mode live|replay]
 #   scripts/trader_pinned.sh shadow_books_daily
+#   scripts/trader_pinned.sh session_warmup
 #
 # Same self-contained shape as `trader_reconcile.sh` and
 # `trader_paper_smoke.sh`: a FRESH virtualenv per invocation, built from the
@@ -20,6 +21,10 @@
 # CRUCIBLE_TRADER_ORDER_ROUTING=ib_paper is set, and nothing in this
 # repository or its box units sets it (`crucible_trader.order_router`).
 # `shadow_books_daily` never connects to the broker.
+# `session_warmup` (alpha-engine-config-I15808) builds exactly the venv
+# `daily_session` would, at 09:00, and only imports the session's modules in it:
+# no broker, no account, no store write. A build that fails fails its unit
+# before the open, and the 09:30 build reuses uv's cache of what it downloaded.
 #
 # Required environment (no defaults, by design): CRUCIBLE_TRADER_STORE_URI,
 # and for daily_session also CRUCIBLE_TRADER_IB_HOST, CRUCIBLE_TRADER_IB_PORT,
@@ -29,9 +34,9 @@ set -euo pipefail
 module="${1:-}"
 case "$module" in
   daily_session) required=(CRUCIBLE_TRADER_STORE_URI CRUCIBLE_TRADER_IB_HOST CRUCIBLE_TRADER_IB_PORT CRUCIBLE_TRADER_IB_CLIENT_ID) ;;
-  shadow_books_daily) required=(CRUCIBLE_TRADER_STORE_URI) ;;
+  shadow_books_daily | session_warmup) required=(CRUCIBLE_TRADER_STORE_URI) ;;
   *)
-    echo "usage: $0 daily_session|shadow_books_daily [args...] (got '${module}')" >&2
+    echo "usage: $0 daily_session|shadow_books_daily|session_warmup [args...] (got '${module}')" >&2
     exit 2
     ;;
 esac

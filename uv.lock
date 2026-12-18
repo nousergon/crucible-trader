@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = "==3.12.*"
 resolution-markers = [
     "sys_platform == 'win32'",
@@ -248,6 +248,7 @@ source = { editable = "." }
 dependencies = [
     { name = "crucible" },
     { name = "packaging" },
+    { name = "pydantic" },
 ]
 
 [package.optional-dependencies]
@@ -268,6 +269,7 @@ requires-dist = [
     { name = "crucible", git = "https://github.com/nousergon/crucible?rev=9602102f9ec2efce264d9eb1f3468112fe41ac18" },
     { name = "ib-async", marker = "extra == 'ib'", specifier = "==2.1.0" },
     { name = "packaging", specifier = ">=24.0" },
+    { name = "pydantic", specifier = ">=2" },
 ]
 provides-extras = ["ib"]
 
