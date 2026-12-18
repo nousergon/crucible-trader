@@ -14,10 +14,12 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
+from order_book_fixture import invalid_book_rows, target_book
 
 from crucible_trader.box import session_watchdog as w
 from crucible_trader.box.market_alert import Unit
 from crucible_trader.box.trade_alert import Store
+from crucible_trader.order_book import ORDER_BOOK_METRIC, order_book_document
 
 NY = ZoneInfo("America/New_York")
 TODAY = dt.date(2026, 11, 11)  # Wednesday; the session serves Tuesday 2026-11-10
@@ -578,7 +580,7 @@ def _tick(
     objects: dict[str, Any] | None = None,
 ) -> w.Outcome:
     return w.tick(
-        _store(objects or {}),
+        _store({BOOK_KEY: TODAYS_BOOK, **(objects or {})}),
         now=now or _at(12, 0),
         run=box,
         send=sends,
@@ -984,6 +986,19 @@ def test_main_pages_from_the_session_start(monkeypatch: pytest.MonkeyPatch) -> N
 # --- a missing book is judged from 09:31 (alpha-engine-config-I15808) ---------------
 
 BOOK_KEY = f"trader/order_books/{DAY}.json"
+
+
+def _book(written: dt.datetime) -> dict[str, Any]:
+    """The decision day's book as the producer writes it, built at ``written``."""
+    return order_book_document(
+        target_book(DAY), previous_weights=None, written_at_utc=_iso(written)
+    )
+
+
+#: Today's book (session 2026-11-11), and one filed under the same key but built
+#: for the session before it.
+TODAYS_BOOK = _book(_at(9, 52))
+OTHER_SESSION_BOOK = _book(_at(9, 52, dt.date(2026, 11, 10)))
 PROGRESS_KEY = f"runs/trader.session/{DAY}/progress.json"
 
 
@@ -1039,7 +1054,8 @@ def test_the_stall_names_the_last_step_reached() -> None:
     ],
 )
 def test_the_missing_book_rule_does_not_fire(kw: dict[str, Any]) -> None:
-    assert w.decide(_stalled(**kw)).action == "none"
+    # The 09:35 page already went out: only the restart rule is judged here.
+    assert w.decide(_stalled(reported=frozenset({w.BOOK_ABSENT}), **kw)).action == "none"
 
 
 def test_an_earlier_runs_progress_does_not_count_for_this_run() -> None:
@@ -1093,26 +1109,31 @@ def test_a_stalled_start_is_restarted_end_to_end_with_its_journal_saved(tmp_path
     assert reads and reads[-1][reads[-1].index("--lines") + 1] == str(w.JOURNAL_LINES)
     # The journal is read before the restart that ends the run it describes.
     assert box.calls.index(reads[-1]) < box.calls.index(box.actions[0])
-    ((text, _),) = sends.sent
+    (_, _), (text, _) = sends.sent
     assert f"saved at {journal}" in text
     assert "its last start-up step was started at 09:31 ET" in text
 
 
 def test_a_present_or_unreadable_book_is_left_to_the_other_rules(tmp_path: Path) -> None:
-    for objects, failing in (({BOOK_KEY: {"rows": []}}, ()), ({}, (f"crucible/{BOOK_KEY}",))):
+    """Never restarted early; an unreadable book is unknown, so it is paged (09:35 rule)."""
+    for objects, failing, action in (
+        ({BOOK_KEY: TODAYS_BOOK}, (), "none"),
+        ({}, (f"crucible/{BOOK_KEY}",), "page_book"),
+    ):
         box, sends = _Box(dict(RUNNING.props)), _Sends()
         store = _store(objects, failing=failing)
         outcome = w.tick(
-            store, now=_at(9, 40), run=box, send=sends, state_dir=tmp_path, command=CMD
+            store, now=_at(9, 40), run=box, send=sends, state_dir=tmp_path / action, command=CMD
         )
-        assert outcome.decision.action == "none" and box.actions == []
+        assert outcome.decision.action == action and box.actions == []
 
 
 def test_an_unreadable_progress_record_is_left_to_the_other_rules(tmp_path: Path) -> None:
     box, sends = _Box(dict(RUNNING.props)), _Sends()
     store = _store({}, failing=[f"crucible/{PROGRESS_KEY}"])
     outcome = w.tick(store, now=_at(9, 40), run=box, send=sends, state_dir=tmp_path, command=CMD)
-    assert outcome.decision.action == "none"
+    # Not restarted early; the absent book is still paged.
+    assert outcome.decision.action == "page_book" and box.actions == []
 
 
 def test_a_journal_that_cannot_be_saved_never_stops_the_restart(tmp_path: Path) -> None:
@@ -1139,3 +1160,217 @@ def test_a_held_retry_saves_no_journal(tmp_path: Path) -> None:
     outcome = w.tick(store, now=_at(9, 51), run=box, send=sends, state_dir=tmp_path, command=CMD)
     assert outcome.decision.action == "retry_held"
     assert cast(_S3, store.client).puts == {}
+
+
+# --- a book still absent at 09:35 pages (alpha-engine-config-I15808) ----------------
+
+
+def _due(**kw: Any) -> w.Facts:
+    """09:35, the 2026-12-09 shape: running since 09:30, no book, no watch."""
+    return _stalled(**{"now": _at(9, 35), **kw})
+
+
+def test_a_book_absent_at_09_35_pages_once_with_where_the_session_is() -> None:
+    d = w.decide_book(_due())
+    assert d is not None and d.action == "page_book" and d.report == w.BOOK_ABSENT
+    assert d.reason == (
+        "at 09:35 ET today's order book is absent, due by 09:35 ET; the session is running "
+        "since 09:30 ET; no start-up step is on its progress record yet"
+    )
+    assert d.auto_fix == w.SESSION_WATCHDOG_AUTO_FIX
+    stepped = w.decide_book(_due(progress=_progress(("gateway_connected", _at(9, 31)))))
+    assert stepped is not None
+    assert "its last start-up step was gateway_connected at 09:31 ET" in stepped.reason
+    unreadable = w.decide_book(_due(book="unreadable", book_problem="the read failed: x"))
+    assert unreadable is not None
+    assert "today's order book is not usable (the read failed: x)" in unreadable.reason
+
+
+@pytest.mark.parametrize(
+    ("session", "where"),
+    [
+        (_session("inactive", "success", started=None), "the session has not started today"),
+        (
+            _session("failed", "exit-code", ended=_at(9, 33)),
+            "the session started at 09:30 ET and is failed (result exit-code)",
+        ),
+    ],
+)
+def test_a_session_that_is_not_running_is_named_on_the_page(session: Unit, where: str) -> None:
+    d = w.decide_book(_due(session=session))
+    assert d is not None and d.action == "page_book" and d.reason.endswith(where)
+
+
+def test_the_page_says_the_kill_switch_holds_the_restart() -> None:
+    d = w.decide_book(_due(kill_switch=("engaged", "freeze since x")))
+    assert d is not None and d.action == "page_book"
+    assert (
+        d.auto_fix
+        == "none: the kill switch is engaged (freeze since x), so the watchdog does not restart it"
+    )
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"now": _at(9, 34)},  # before the book is due
+        {"book": "present"},
+        {"reported": frozenset({w.BOOK_ABSENT})},  # once a day
+        # A done day whose record says the book was not written: crucible
+        # alerts.evaluate_order_book pages that (trader.order_book), as it
+        # does a record with no book row at all.
+        {"run": {"status": "ok"}},
+        {"run": {"status": "ok", "metrics": ["x", {"name": ORDER_BOOK_METRIC, "status": "FAIL"}]}},
+        {"run": HELD_RUN},  # a held day: the held page owns it
+        {"now": _at(15, 51)},  # after the last restart: the close notice owns the day
+        {"now": _at(9, 35, dt.date(2026, 11, 26))},  # Thanksgiving: no session
+    ],
+)
+def test_the_book_page_is_not_sent(kw: dict[str, Any]) -> None:
+    assert w.decide_book(_due(**kw)) is None
+
+
+@pytest.mark.parametrize(("start_rc", "notice_delivered"), [(1, True), (0, False)])
+def test_failed_remediation_at_the_deadline_still_pages(
+    tmp_path: Path, start_rc: int, notice_delivered: bool
+) -> None:
+    box = _Box(dict(_session(started=_at(9, 29)).props), start_rc=start_rc)
+    sends = _Sends()
+
+    def send(text: str, *, auto_fix: str) -> bool:
+        sends(text, auto_fix=auto_fix)
+        return "order book MISSING" in text or notice_delivered
+
+    outcome = w.tick(_store({}), now=_at(9, 35), run=box, send=send, state_dir=tmp_path)
+    assert outcome.decision.action == "restart" and len(box.actions) == 1
+    assert outcome.delivered is notice_delivered
+    assert ("systemctl restart` failed" in outcome.decision.reason) == bool(start_rc)
+    assert "order book MISSING at 09:35 ET" in sends.sent[0][0]
+    assert len(sends.sent) == 2
+    if start_rc:
+        assert "session restart failed" in sends.sent[1][0]
+    state = w.load_state(tmp_path / f"{TODAY}.json")
+    assert state.reported == [w.BOOK_ABSENT] and w.restarts_used(state) == 1
+
+
+def test_an_ok_run_that_says_its_book_was_written_still_pages_a_missing_book() -> None:
+    """Nothing else pages this: the harness's book alarm reads the same OK row."""
+    run = {"status": "ok", "metrics": [{"name": ORDER_BOOK_METRIC, "status": "OK"}]}
+    d = w.decide_book(_due(run=run))
+    assert d is not None and d.action == "page_book"
+
+
+def test_a_book_key_holding_another_sessions_book_is_no_book_for_the_early_restart(
+    tmp_path: Path,
+) -> None:
+    """The session has not written today's book; the progress guards still hold."""
+    box, sends = _Box(dict(RUNNING.props)), _Sends()
+    store = _store({BOOK_KEY: OTHER_SESSION_BOOK})
+    outcome = w.tick(store, now=_at(9, 40), run=box, send=sends, state_dir=tmp_path, command=CMD)
+    assert outcome.decision.action == "restart" and len(box.actions) == 1
+    assert (
+        "has written no order book for today (the book key holds: it is the book for session "
+        "2026-11-10, not 2026-11-11)" in outcome.decision.reason
+    )
+
+
+def test_inside_the_window_a_quiet_tick_pages_the_missing_book() -> None:
+    young = _session(started=_at(9, 55))  # started by hand, too young to judge
+    d = w.decide_book(_due(session=young, now=_at(10, 0)))
+    assert d is not None and d.action == "page_book" and "running since 09:55 ET" in d.reason
+
+
+def test_the_09_35_page_end_to_end(tmp_path: Path) -> None:
+    box, sends = _Box(dict(RUNNING.props)), _Sends()
+    store = _store({PROGRESS_KEY: _progress(("started", _at(9, 31)))})
+    page = w.tick(store, now=_at(9, 35), run=box, send=sends, state_dir=tmp_path, command=CMD)
+
+    assert page.decision.action == "page_book" and page.delivered and box.actions == []
+    ((text, auto_fix),) = sends.sent
+    assert "order book MISSING at 09:35 ET" in text and "last start-up step was started" in text
+    assert "You:" in text and "systemctl start --no-block" in text and auto_fix in text
+    state = json.loads((tmp_path / "2026-11-11.json").read_text())
+    assert w.BOOK_ABSENT in state["reported"]
+    # A watch can be fresh while the book is unreadable, empty or another
+    # session's. None of them is today's book: keep the alarm open.
+    watch = {f"{w.ENTRY_WATCH_PREFIX}{DAY}.json": _watch(updated=_at(9, 45))}
+    for minute, store in (
+        (45, _store(watch, failing=[f"crucible/{BOOK_KEY}"])),
+        (50, _store({**watch, BOOK_KEY: {}})),
+        (55, _store({**watch, BOOK_KEY: OTHER_SESSION_BOOK})),
+    ):
+        outcome = w.tick(store, now=_at(9, minute), run=box, send=sends, state_dir=tmp_path)
+        assert outcome.decision.action == "none" and len(sends.sent) == 1
+        assert w.load_state(tmp_path / f"{TODAY}.json").reported == [w.BOOK_ABSENT]
+
+    # Reading today's book closes the alarm even if there is no entry watch yet.
+    present = _store({BOOK_KEY: TODAYS_BOOK})
+    young = _Box(dict(_session(started=_at(9, 51)).props))
+    for minute in (55, 56):
+        w.tick(present, now=_at(9, minute), run=young, send=sends, state_dir=tmp_path)
+    assert sum("order book available" in text for text, _ in sends.sent) == 1
+    assert w.load_state(tmp_path / f"{TODAY}.json").reported == [
+        w.BOOK_ABSENT,
+        w.BOOK_RECOVERED,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("objects", "failing", "problem"),
+    [
+        ({BOOK_KEY: {}}, (), f"not the {DAY} order book"),
+        ({BOOK_KEY: {**TODAYS_BOOK, "rows": [None]}}, (), "invalid order book row 0"),
+        (
+            {BOOK_KEY: {**TODAYS_BOOK, "rows": [{"ticker": "AAA", "target_weight": "0.5"}]}},
+            (),
+            "invalid order book row 0: fields do not match",
+        ),
+        *[
+            ({BOOK_KEY: {**TODAYS_BOOK, "rows": rows}}, (), detail)
+            for rows, detail in invalid_book_rows(TODAYS_BOOK["rows"])
+        ],
+        (
+            {BOOK_KEY: OTHER_SESSION_BOOK},
+            (),
+            "it is the book for session 2026-11-10, not 2026-11-11",
+        ),
+        ({BOOK_KEY: {**TODAYS_BOOK, "session_date": None}}, (), "session_date None is not"),
+        ({BOOK_KEY: {**TODAYS_BOOK, "schema_version": "x"}}, (), "schema_version 'x' is not"),
+        ({}, (f"crucible/{BOOK_KEY}",), "the read failed: InternalError"),
+    ],
+)
+def test_a_document_that_is_not_todays_book_pages_even_beside_a_complete_watch(
+    tmp_path: Path, objects: dict[str, Any], failing: tuple[str, ...], problem: str
+) -> None:
+    """The producer's own check decides; a completed watch never stands in for the book."""
+    watch = {f"{w.ENTRY_WATCH_PREFIX}{DAY}.json": _watch("complete", _at(9, 34))}
+    store = _store({**objects, **watch}, failing=failing)
+    box, sends = _Box(dict(RUNNING.props)), _Sends()
+    page = w.tick(store, now=_at(9, 35), run=box, send=sends, state_dir=tmp_path, command=CMD)
+    assert page.decision.action == "page_book" and page.delivered
+    assert f"today's order book is not usable ({problem}" in page.decision.reason
+    assert len(sends.sent) == 1 and box.actions == []
+    outcome = w.tick(store, now=_at(9, 36), run=box, send=sends, state_dir=tmp_path)
+    assert outcome.decision.action == "none" and len(sends.sent) == 1
+    assert w.load_state(tmp_path / f"{TODAY}.json").reported == [w.BOOK_ABSENT]
+
+
+def test_an_undelivered_book_page_is_sent_again(tmp_path: Path) -> None:
+    box = _Box(dict(RUNNING.props))
+    store = _store({})
+    first = w.tick(
+        store, now=_at(9, 35), run=box, send=_Sends(ok=False), state_dir=tmp_path, command=CMD
+    )
+    assert first.decision.action == "page_book" and not first.delivered
+
+    def deliver_restart(text: str, *, auto_fix: str) -> bool:
+        return "restarted by the watchdog" in text
+
+    restarted = w.tick(
+        store, now=_at(9, 40), run=box, send=deliver_restart, state_dir=tmp_path, command=CMD
+    )
+    assert restarted.decision.action == "restart" and not restarted.delivered
+    sends = _Sends()
+    young = _Box(dict(_session(started=_at(9, 41)).props))
+    second = w.tick(store, now=_at(9, 45), run=young, send=sends, state_dir=tmp_path, command=CMD)
+    assert second.decision.action == "page_book" and len(sends.sent) == 1

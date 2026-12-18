@@ -14,9 +14,11 @@ from typing import Any
 
 import pytest
 from krepis.telegram import INFORMATIONAL
+from order_book_fixture import invalid_book_rows, target_book
 
 from crucible_trader.box import market_alert as m
 from crucible_trader.box.trade_alert import Store
+from crucible_trader.order_book import order_book_document
 
 # Wednesday 2026-11-11: the session trades the book of Tuesday 2026-11-10.
 OPEN_AT = dt.datetime(2026, 11, 11, 14, 40, tzinfo=dt.UTC)  # 09:40 ET
@@ -65,7 +67,9 @@ class _S3:
 
 
 BOOK = {
-    "written_at_utc": "2026-11-11T13:41:00Z",
+    **order_book_document(
+        target_book(DAY), previous_weights=None, written_at_utc="2026-11-11T13:41:00Z"
+    ),
     "stage": "pre_open",
     "summary": {"actions": {"enter": 2, "exit": 1, "increase": 1, "hold": 3, "ineligible": 800}},
 }
@@ -451,7 +455,7 @@ def test_a_held_session_is_named_at_the_open(tmp_path: Path) -> None:
     ((text, _),) = sent.calls
     lines = _lines(text)
     assert "❌ No predictions for 2026-11-10" in lines
-    assert "❌ No order book for 2026-11-10" in lines
+    assert "⏳ No order book for 2026-11-10 (watchdog page due at 09:35 ET)" in lines
     assert "❌ Trading session HELD and placed no order: no feed" in lines
 
 
@@ -466,11 +470,47 @@ def test_a_live_account_on_the_gateway_is_a_cross_and_no_account_id_is_printed(
     assert "DU" not in text
 
 
-def test_an_unreadable_document_is_a_cross_not_an_absence(tmp_path: Path) -> None:
-    store = _store({}, denied=[f"crucible/trader/order_books/{DAY}.json"])
+BOOK_KEY = f"trader/order_books/{DAY}.json"
+
+
+@pytest.mark.parametrize(
+    ("book", "denied", "detail"),
+    [
+        (None, False, f"No order book for {DAY}"),
+        (None, True, f"Could not read {BOOK_KEY} (InternalError)"),
+        ({}, False, f"Order book for {DAY} not usable (not the {DAY} order book)"),
+        (
+            {**BOOK, "rows": [None]},
+            False,
+            f"Order book for {DAY} not usable (invalid order book row 0: expected an object)",
+        ),
+        *[
+            ({**BOOK, "rows": rows}, False, f"Order book for {DAY} not usable ({detail})")
+            for rows, detail in invalid_book_rows(BOOK["rows"])
+        ],
+        (
+            # Filed under today's key, built (late) for the session before it.
+            {**BOOK, "session_date": DAY, "written_at_utc": "2026-11-10T15:41:00Z"},
+            False,
+            f"Order book for {DAY} not usable (it is the book for session {DAY}, not 2026-11-11)",
+        ),
+    ],
+)
+def test_the_open_book_reminder_is_silent_and_tracks_recovery(
+    tmp_path: Path, book: dict[str, Any] | None, denied: bool, detail: str
+) -> None:
+    """Only today's book, by the producer's own check, is a ✅ (alpha-engine-config-I15808)."""
+    objects = {name: doc for name, doc in OPEN_DOCS.items() if name != BOOK_KEY}
+    if book is not None:
+        objects[BOOK_KEY] = book
+    store = _store(objects, denied=[f"crucible/{BOOK_KEY}"] if denied else [])
     _, sent = _notify("open", store, tmp_path, now=OPEN_AT, session=RUNNING)
-    ((text, _),) = sent.calls
-    assert f"❌ Could not read trader/order_books/{DAY}.json (InternalError)" in _lines(text)
+    ((text, auto_fix),) = sent.calls
+    assert f"⏳ {detail} (watchdog page due at 09:35 ET)" in _lines(text)
+    assert auto_fix == INFORMATIONAL
+    facts = m.gather_store(store, now=OPEN_AT)
+    assert m.recheckable_failures(facts) == ["book"]
+    assert "LATE" not in m.render_open_update(facts)  # a book that is not today's is never late
 
 
 # --- the close ----------------------------------------------------------------
