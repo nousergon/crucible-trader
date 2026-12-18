@@ -563,7 +563,7 @@ class _Sends:
         self.ok = ok
         self.sent: list[tuple[str, str]] = []
 
-    def __call__(self, text: str, *, auto_fix: str) -> bool:
+    def __call__(self, text: str, *, auto_fix: str, **_kwargs: object) -> bool:
         self.sent.append((text, auto_fix))
         return self.ok
 
@@ -1237,7 +1237,7 @@ def test_failed_remediation_at_the_deadline_still_pages(
     box = _Box(dict(_session(started=_at(9, 29)).props), start_rc=start_rc)
     sends = _Sends()
 
-    def send(text: str, *, auto_fix: str) -> bool:
+    def send(text: str, *, auto_fix: str, **_kwargs: object) -> bool:
         sends(text, auto_fix=auto_fix)
         return "order book MISSING" in text or notice_delivered
 
@@ -1363,7 +1363,7 @@ def test_an_undelivered_book_page_is_sent_again(tmp_path: Path) -> None:
     )
     assert first.decision.action == "page_book" and not first.delivered
 
-    def deliver_restart(text: str, *, auto_fix: str) -> bool:
+    def deliver_restart(text: str, *, auto_fix: str, **_kwargs: object) -> bool:
         return "restarted by the watchdog" in text
 
     restarted = w.tick(
