@@ -85,6 +85,8 @@ __all__ = [
     "ShareBasis",
     "order_book_document",
     "order_book_key",
+    "order_book_rows",
+    "order_book_session_date",
     "record_order_book",
     "sector_labels",
 ]
@@ -213,6 +215,47 @@ def _session_date(stamp: str) -> str | None:
 def order_book_key(trading_day: str) -> str:
     dt.date.fromisoformat(trading_day)  # raises on anything but an ISO day
     return f"{ORDER_BOOKS_PREFIX}{trading_day}.json"
+
+
+def order_book_rows(document: object, trading_day: str) -> list[dict[str, Any]]:  # pyright: ignore[reportExplicitAny]  # JSON rows
+    """The rows of ``document`` when it is ``trading_day``'s order book.
+
+    The one identity check a reader of a stored book applies: the document is
+    filed for ``trading_day`` (the decision day its key names) and carries its
+    rows. Raises ``ValueError`` otherwise.
+    """
+    if not isinstance(document, dict):
+        raise ValueError(f"not the {trading_day} order book: not a JSON object")
+    fields = cast("dict[str, object]", document)
+    rows = fields.get("rows")
+    if fields.get("trading_day") != trading_day or not isinstance(rows, list):
+        raise ValueError(f"not the {trading_day} order book")
+    return [
+        cast("dict[str, Any]", r)  # pyright: ignore[reportExplicitAny]  # JSON row
+        for r in cast("list[object]", rows)
+        if isinstance(r, dict)
+    ]
+
+
+def order_book_session_date(document: object, trading_day: str) -> dt.date:
+    """The session ``document`` trades (its ``session_date``), when it is
+    ``trading_day``'s `order_book.v1` book.
+
+    :func:`order_book_rows`, plus the version and ``session_date`` this module
+    writes (:func:`order_book_document`). A reader that must know the book is
+    the CURRENT session's (the session watchdog, alpha-engine-config-I15808)
+    compares the answer to that session: a book filed under the right key but
+    built for another session is not it. Raises ``ValueError`` otherwise.
+    """
+    order_book_rows(document, trading_day)
+    fields = cast("dict[str, object]", document)
+    version = fields.get("schema_version")
+    if version != ORDER_BOOK_SCHEMA_VERSION:
+        raise ValueError(f"schema_version {version!r} is not {ORDER_BOOK_SCHEMA_VERSION}")
+    stamp = fields.get("session_date")
+    if not isinstance(stamp, str):
+        raise ValueError(f"session_date {stamp!r} is not an ISO day")
+    return dt.date.fromisoformat(stamp)
 
 
 def _action(*, previous: float, target: float, eligible: bool, sentinel: str | None) -> str:
@@ -491,10 +534,7 @@ def _read_book(store: Store, trading_day: str) -> list[dict[str, Any]] | None:  
     try:
         if not store.exists(key):
             return None
-        document = json.loads(store.get_bytes(key).decode("utf-8"))
-        if document.get("trading_day") != trading_day or not isinstance(document["rows"], list):
-            raise ValueError(f"not the {trading_day} order book")
-        return [r for r in document["rows"] if isinstance(r, dict)]
+        return order_book_rows(json.loads(store.get_bytes(key).decode("utf-8")), trading_day)
     except Exception as exc:  # noqa: BLE001 - a holding run ends; the session goes on
         log.warning("order book %s unreadable, ending the holding run: %s", key, exc)
         return None

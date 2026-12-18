@@ -9,11 +9,10 @@ import pandas as pd
 import pytest
 from crucible.features import DEFAULT_FEATURE_VERSION
 from crucible.keys import features_key
-from crucible.slots.strategy import BookUniverse
 from crucible.store import LocalStore
+from order_book_fixture import target_book
 
 from crucible_trader.books_retention import is_books_key
-from crucible_trader.construction import TargetBook
 from crucible_trader.order_book import (
     HELD_SESSIONS_WALK_LIMIT,
     ORDER_BOOK_METRIC,
@@ -26,29 +25,6 @@ from crucible_trader.order_book import (
 )
 
 NOW = dt.datetime(2026, 11, 5, 15, 0, tzinfo=dt.UTC)
-
-
-def _book() -> TargetBook:
-    tickers = ("AAA", "BBB", "CCC", "DDD", "SPY", "$CASH")
-    universe = BookUniverse(
-        tickers=tickers, sectors=("t", "t", "f", "f", "idx", "cash"), benchmark_idx=4, cash_idx=5
-    )
-    return TargetBook(
-        trading_day="2026-11-05",
-        s_champion="s:arm:x",
-        m_champion="m:arm:y",
-        u_champion=None,
-        universe=universe,
-        weights={"AAA": 0.6, "BBB": 0.0, "CCC": 0.3, "DDD": 0.0, "SPY": 0.0, "$CASH": 0.1},
-        turnover_one_way_ratio=0.5,
-        cost_bps=3.0,
-        portfolio_notional_usd=100_000.0,
-        evidence={},
-        metric={},
-        session_inputs_key="k",
-        alpha={"AAA": 0.02, "BBB": 0.01, "CCC": 0.015, "DDD": -0.01, "SPY": 0.0, "$CASH": 0.0},
-        eligible={"AAA": True, "BBB": True, "CCC": True, "DDD": False, "SPY": False, "$CASH": True},
-    )
 
 
 class _Ctx:
@@ -67,7 +43,7 @@ class _Ctx:
 
 def test_every_name_is_a_row_with_what_the_book_does_with_it() -> None:
     doc = order_book_document(
-        _book(), previous_weights={"BBB": 0.2, "AAA": 0.6}, written_at_utc="t"
+        target_book(), previous_weights={"BBB": 0.2, "AAA": 0.6}, written_at_utc="t"
     )
     actions = {r["ticker"]: r["action"] for r in doc["rows"]}
     assert actions == {
@@ -86,7 +62,7 @@ def test_every_name_is_a_row_with_what_the_book_does_with_it() -> None:
 
 
 def test_an_eligible_name_with_no_weight_is_not_selected() -> None:
-    doc = order_book_document(_book(), previous_weights=None, written_at_utc="t")
+    doc = order_book_document(target_book(), previous_weights=None, written_at_utc="t")
     assert {r["ticker"]: r["action"] for r in doc["rows"]}["BBB"] == "not_selected"
     assert doc["previous_book"] == "all_cash"
     # codex ac64b346aa382999: an all-cash previous book records cash at 1.0.
@@ -96,7 +72,7 @@ def test_an_eligible_name_with_no_weight_is_not_selected() -> None:
 
 def test_the_book_is_written_under_its_day_and_is_a_book_of_record(tmp_path) -> None:
     ctx = _Ctx(LocalStore(tmp_path))
-    key = record_order_book(ctx, _book(), previous_weights=None, now=NOW)
+    key = record_order_book(ctx, target_book(), previous_weights=None, now=NOW)
     assert key == order_book_key("2026-11-05") == "trader/order_books/2026-11-05.json"
     assert is_books_key(key)
     doc = json.loads(ctx.store.get_bytes(key))
@@ -110,7 +86,7 @@ def test_a_failed_write_never_stops_the_session(tmp_path) -> None:
             raise PermissionError("AccessDenied")
 
     ctx = Refusing(LocalStore(tmp_path))
-    assert record_order_book(ctx, _book(), previous_weights=None, now=NOW) is None
+    assert record_order_book(ctx, target_book(), previous_weights=None, now=NOW) is None
     assert (
         ctx.metrics[-1]["status"] == "FAIL" and "AccessDenied" in ctx.metrics[-1]["status_reason"]
     )
@@ -118,7 +94,7 @@ def test_a_failed_write_never_stops_the_session(tmp_path) -> None:
 
 def test_a_weight_moved_up_or_down_is_increase_or_reduce() -> None:
     doc = order_book_document(
-        _book(), previous_weights={"AAA": 0.4, "CCC": 0.5}, written_at_utc="t"
+        target_book(), previous_weights={"AAA": 0.4, "CCC": 0.5}, written_at_utc="t"
     )
     actions = {r["ticker"]: r["action"] for r in doc["rows"]}
     assert actions["AAA"] == "increase" and actions["CCC"] == "reduce"
@@ -131,7 +107,7 @@ def test_a_refused_lock_is_a_fail_metric_but_the_book_stays_written(tmp_path, mo
         ob, "lock_books_records", lambda store, keys, **k: ([], {keys[0]: "no lock"})
     )
     ctx = _Ctx(LocalStore(tmp_path))
-    assert record_order_book(ctx, _book(), previous_weights=None, now=NOW) is not None
+    assert record_order_book(ctx, target_book(), previous_weights=None, now=NOW) is not None
     assert ctx.metrics[-1]["status"] == "FAIL" and "no lock" in ctx.metrics[-1]["status_reason"]
 
 
@@ -141,7 +117,7 @@ def test_a_metric_that_cannot_be_recorded_does_not_raise(tmp_path) -> None:
             raise RuntimeError("manifest closed")
 
     assert record_order_book(
-        NoMetrics(LocalStore(tmp_path)), _book(), previous_weights=None, now=NOW
+        NoMetrics(LocalStore(tmp_path)), target_book(), previous_weights=None, now=NOW
     )
 
 
@@ -242,12 +218,14 @@ class TestTheClockIsDerivedFromTheTradersOwnBooks:
         assert held_sessions_from_order_books(store, TODAY) == {"AAA": 1}
         store.put_bytes(order_book_key(D5), json.dumps({"trading_day": D5}).encode())
         assert held_sessions_from_order_books(store, TODAY) == {}
+        store.put_bytes(order_book_key(D5), json.dumps([{"trading_day": D5}]).encode())
+        assert held_sessions_from_order_books(store, TODAY) == {}
 
 
 class TestTheBookStampsTheClockItCarriesForward:
     def test_each_row_carries_its_count(self) -> None:
         doc = order_book_document(
-            _book(),
+            target_book(),
             previous_weights={"BBB": 0.2, "AAA": 0.6},
             written_at_utc="t",
             held_sessions={"AAA": 4, "BBB": 2},
@@ -258,14 +236,14 @@ class TestTheBookStampsTheClockItCarriesForward:
         assert stamps == {"AAA": 5, "BBB": 0, "CCC": 1, "DDD": 0, "SPY": None, "$CASH": None}
 
     def test_with_no_clock_every_held_name_starts_at_one(self) -> None:
-        doc = order_book_document(_book(), previous_weights=None, written_at_utc="t")
+        doc = order_book_document(target_book(), previous_weights=None, written_at_utc="t")
         assert {r["ticker"]: r["held_sessions"] for r in doc["rows"]}["AAA"] == 1
 
     def test_tomorrows_clock_is_one_read_of_todays_book(self, tmp_path) -> None:
         store = LocalStore(tmp_path)
         key = record_order_book(
             _Ctx(store),
-            _book(),
+            target_book(),
             previous_weights={"AAA": 0.6},
             now=NOW,
             held_sessions={"AAA": 2},
@@ -296,7 +274,7 @@ def test_each_row_carries_its_gics_sector_label_beside_the_engine_sector(tmp_pat
         "2026-11-05",
         {"AAA": "Information Technology", "BBB": " Financials ", "CCC": None, "SPY": None},
     )
-    key = record_order_book(ctx, _book(), previous_weights=None, now=NOW)
+    key = record_order_book(ctx, target_book(), previous_weights=None, now=NOW)
     doc = json.loads(ctx.store.get_bytes(key))
     labels = {r["ticker"]: r["sector_label"] for r in doc["rows"]}
     assert labels == {
@@ -313,7 +291,7 @@ def test_each_row_carries_its_gics_sector_label_beside_the_engine_sector(tmp_pat
 
 def test_no_feature_artifact_leaves_the_sector_labels_null_and_the_book_written(tmp_path) -> None:
     ctx = _Ctx(LocalStore(tmp_path))
-    key = record_order_book(ctx, _book(), previous_weights=None, now=NOW)
+    key = record_order_book(ctx, target_book(), previous_weights=None, now=NOW)
     doc = json.loads(ctx.store.get_bytes(key))
     assert {r["sector_label"] for r in doc["rows"]} == {None}
     assert doc["sector_label_source"] is None and ctx.metrics[-1]["status"] == "OK"
@@ -322,7 +300,7 @@ def test_no_feature_artifact_leaves_the_sector_labels_null_and_the_book_written(
 def test_an_unreadable_feature_artifact_never_costs_the_book(tmp_path) -> None:
     ctx = _Ctx(LocalStore(tmp_path))
     ctx.store.put_bytes(features_key(DEFAULT_FEATURE_VERSION, "2026-11-05"), b"not parquet")
-    key = record_order_book(ctx, _book(), previous_weights=None, now=NOW)
+    key = record_order_book(ctx, target_book(), previous_weights=None, now=NOW)
     assert key is not None and ctx.metrics[-1]["status"] == "OK"
     doc = json.loads(ctx.store.get_bytes(key))
     assert {r["sector_label"] for r in doc["rows"]} == {None}
@@ -336,7 +314,7 @@ def test_each_held_row_carries_the_shares_the_session_sized(tmp_path) -> None:
     )
     key = record_order_book(
         ctx,
-        _book(),
+        target_book(),
         previous_weights={"AAA": 0.55, "BBB": 0.05},
         now=NOW,
         share_basis=lambda: basis,
@@ -368,7 +346,7 @@ def test_each_held_row_carries_the_shares_the_session_sized(tmp_path) -> None:
 
 
 def test_without_a_share_basis_the_share_columns_are_null() -> None:
-    doc = order_book_document(_book(), previous_weights=None, written_at_utc="t")
+    doc = order_book_document(target_book(), previous_weights=None, written_at_utc="t")
     assert {(r["previous_shares"], r["target_shares"]) for r in doc["rows"]} == {(None, None)}
     assert {(r["trade_shares"], r["trade_notional_usd"]) for r in doc["rows"]} == {(None, None)}
     assert doc["share_basis"] is None
@@ -380,7 +358,7 @@ def test_a_failing_share_basis_never_costs_the_book(tmp_path) -> None:
     def broken() -> ShareBasis:
         raise RuntimeError("router state unreadable")
 
-    key = record_order_book(ctx, _book(), previous_weights=None, now=NOW, share_basis=broken)
+    key = record_order_book(ctx, target_book(), previous_weights=None, now=NOW, share_basis=broken)
     assert key is not None and ctx.metrics[-1]["status"] == "OK"
     doc = json.loads(ctx.store.get_bytes(key))
     assert doc["share_basis"] is None
@@ -441,7 +419,7 @@ def test_the_book_carries_what_the_optimizer_solved_and_its_settings() -> None:
         "covariance_shrinkage": "ledoit_wolf",
         "min_hold_days": 5,
     }
-    book = dataclasses.replace(_book(), optimizer=record)
+    book = dataclasses.replace(target_book(), optimizer=record)
     doc = order_book_document(book, previous_weights=None, written_at_utc="t")
     assert json.loads(json.dumps(doc))["optimizer"] == record
 
@@ -471,12 +449,14 @@ def test_a_value_that_will_not_serialise_is_dropped_not_fatal() -> None:
 
 
 def test_a_book_without_an_optimizer_block_writes_null() -> None:
-    doc = order_book_document(_book(), previous_weights=None, written_at_utc="t")
+    doc = order_book_document(target_book(), previous_weights=None, written_at_utc="t")
     assert doc["optimizer"] is None
 
 
 def test_the_book_carries_reader_facing_percentages_and_an_exchange_clock_build_time() -> None:
-    doc = order_book_document(_book(), previous_weights=None, written_at_utc="2026-11-13T14:32:14Z")
+    doc = order_book_document(
+        target_book(), previous_weights=None, written_at_utc="2026-11-13T14:32:14Z"
+    )
     assert doc["built_at_et"] == "2026-11-13 09:32 ET"
     assert doc["session_date"] == "2026-11-13"
     assert doc["summary"]["cash_weight_pct"] == round(doc["summary"]["cash_weight"] * 100, 3)
@@ -485,14 +465,16 @@ def test_the_book_carries_reader_facing_percentages_and_an_exchange_clock_build_
 
 @pytest.mark.parametrize("stamp", ["t", "2026-11-13T14:32:14"])
 def test_an_unreadable_or_zoneless_build_time_reads_null(stamp) -> None:
-    doc = order_book_document(_book(), previous_weights=None, written_at_utc=stamp)
+    doc = order_book_document(target_book(), previous_weights=None, written_at_utc=stamp)
     assert doc["built_at_et"] is None
     assert doc["session_date"] is None
 
 
 def test_the_session_date_is_the_exchange_day_the_book_was_written() -> None:
     # 12-09's book, solved on the 12-08 close and written at 09:54 ET on 12-09.
-    doc = order_book_document(_book(), previous_weights=None, written_at_utc="2026-12-09T14:54:05Z")
+    doc = order_book_document(
+        target_book(), previous_weights=None, written_at_utc="2026-12-09T14:54:05Z"
+    )
     assert doc["session_date"] == "2026-12-09"
 
 
@@ -520,7 +502,7 @@ def test_a_held_row_carries_the_broker_average_cost() -> None:
         avg_costs={"AAA": 95.5, "BBB": 60.0, "CCC": 1.0},
     )
     doc = order_book_document(
-        _book(),
+        target_book(),
         previous_weights={"AAA": 0.55, "BBB": 0.05},
         written_at_utc="t",
         shares=basis,
