@@ -41,6 +41,15 @@ def test_the_shadow_books_need_only_a_store() -> None:
     assert result.returncode == 2 and "CRUCIBLE_TRADER_STORE_URI is unset" in result.stderr
 
 
+def test_the_session_warmup_needs_only_a_store_never_the_gateway() -> None:
+    """alpha-engine-config-I15808: the 09:00 build connects to nothing, so it
+    asks for no gateway address or client id."""
+    result = _run("session_warmup")
+    assert result.returncode == 2 and "CRUCIBLE_TRADER_STORE_URI is unset" in result.stderr
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "shadow_books_daily | session_warmup) required=(CRUCIBLE_TRADER_STORE_URI) ;;" in text
+
+
 def test_nothing_in_the_script_turns_routing_on() -> None:
     """Routing is an operator decision (I11545 ruling 3): the script may
     mention the switch, never set it."""

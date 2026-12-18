@@ -4,7 +4,8 @@ Run by ``alpha-engine-v2-session-watchdog.timer`` every five minutes from 09:00
 to 15:55 New York time on weekdays, and once more at 16:05. It acts only
 between :data:`WINDOW_OPEN` (09:45) and ten minutes before the session's close
 (:data:`WINDOW_CLOSE_BEFORE`), on an NYSE trading day, plus the 16:05 pass;
-a running session with no order book is judged from :data:`EARLY_OPEN` (09:31).
+a running session with no order book is judged from :data:`EARLY_OPEN` (09:31),
+and a book still absent at :data:`BOOK_DUE_BY` (09:35) is paged.
 
 **Why this exists.** Brian 2026-11-11: the open notice said "Auto-fix: none;
 nothing on the box retries or restarts the trader". His standing rule is no
@@ -40,6 +41,21 @@ the others. A book that cannot be read (other than absent), or a progress
 record that cannot be read, does not trigger it; the stale-watch rule still
 applies. The timer fires every five minutes, so a 09:30 start that stalls is
 restarted at the 09:40 tick.
+
+**A book still absent at 09:35 pages** (alpha-engine-config-I15808, Brian's
+ruling of 2026-12-17: the book keeps being built at the open, and a missing one
+pages at 09:35). The first tick at or after :data:`BOOK_DUE_BY` (the time the
+open notice calls a later book LATE) that finds no order book for the day, or
+one it cannot read, sends one push notice (:data:`BOOK_ABSENT`), once a day. It
+says where the session is (running and its last start-up step, ended, or not
+started today) and what the watchdog does next. It is a notice, never a restart
+and never a way past a guard; the rules above still decide every restart, and
+take its tick when one is due (that restart's own notice names the missing
+book). It is not sent for a day that is done, for a held day (the held page
+owns it), or once the watchdog has restarted or started the session today (its
+notice said so). The timer fires at 09:35, so the page goes out then, five
+minutes before the 09:40 open notice; a session seen running with a fresh watch
+after it is announced once as running again.
 
 **The journal is kept before a restart.** Before it restarts or starts the
 session, the watchdog copies the last :data:`JOURNAL_LINES` lines of the
@@ -138,10 +154,17 @@ from zoneinfo import ZoneInfo
 from krepis.telegram import brief_alert
 from krepis.trading_calendar import is_trading_day, previous_trading_day, session_close_et
 
-from crucible_trader.box.market_alert import CONSOLE_URL, ENTRY_WATCH_PREFIX, SESSION_UNIT, Unit
+from crucible_trader.box.market_alert import (
+    BOOK_DUE_BY,
+    CONSOLE_URL,
+    ENTRY_WATCH_PREFIX,
+    SESSION_UNIT,
+    Unit,
+)
 from crucible_trader.box.trade_alert import (
     ORDER_BOOK_PREFIX,
     RUNS_PREFIX,
+    SESSION_WATCHDOG_AUTO_FIX,
     TRADER_ENV,
     Doc,
     Store,
@@ -187,6 +210,9 @@ MAX_RESTARTS = 2
 #: 09:51), up to :data:`MAX_HELD_RETRIES` times (to about 12:30 ET).
 HELD_RETRY_EVERY = dt.timedelta(minutes=20)
 MAX_HELD_RETRIES = 8
+#: The once-a-day report that today's order book was absent at
+#: :data:`BOOK_DUE_BY` (alpha-engine-config-I15808). One of :data:`DOWN_REPORTS`.
+BOOK_ABSENT = "book_absent"
 #: The ``kind`` a held retry is recorded under in the day's state file.
 HELD_RETRY = "held_retry"
 #: The once-a-day report that a held session has been announced
@@ -267,6 +293,7 @@ Action = Literal[
     "hard_stop",
     "recovered",
     "page_held",
+    "page_book",
 ]
 
 #: The once-a-day reports that tell the channel the session is DOWN and staying
@@ -274,7 +301,7 @@ Action = Literal[
 #: (:data:`RECOVERED`): Brian 2026-11-12, "we never updated the channel that it
 #: is now working again" -- the last word in #trades was "out of restarts" for
 #: a session a manual start had brought back an hour earlier.
-DOWN_REPORTS = ("give_up", "operator_stop", "kill_switch", "chain", "held_out", HELD)
+DOWN_REPORTS = ("give_up", "operator_stop", "kill_switch", "chain", "held_out", HELD, BOOK_ABSENT)
 RECOVERED = "recovered"
 
 
@@ -282,7 +309,8 @@ RECOVERED = "recovered"
 class Decision:
     """What to do, why, and (for ``hold``) which once-a-day report it is.
 
-    ``auto_fix`` is what a ``page_held`` notice says the watchdog does next."""
+    ``auto_fix`` is what a ``page_held`` or ``page_book`` notice says the
+    watchdog does next."""
 
     action: Action
     reason: str
@@ -460,6 +488,55 @@ def _missing_book(f: Facts, local: dt.datetime) -> tuple[Action, str] | None:
     )
 
 
+def _where(f: Facts, local: dt.datetime) -> str:
+    """Where today's session is, for the missing-book page."""
+    started = _started(f.session)
+    if started is None or started.astimezone(NEW_YORK).date() != local.date():
+        return "the session has not started today"
+    if not f.session.running:
+        return (
+            f"the session started at {_hm(started)} ET and is {f.session.active} "
+            f"(result {f.session.result})"
+        )
+    reached = last_progress(f.progress, started)
+    step = (
+        "no start-up step is on its progress record yet"
+        if reached is None
+        else f"its last start-up step was {reached[0]} at {_hm(reached[1])} ET"
+    )
+    return f"the session is running since {_hm(started)} ET; {step}"
+
+
+def _book_page(f: Facts, local: dt.datetime) -> Decision | None:
+    """The once-a-day ``page_book`` notice for a book absent at 09:35, or ``None``.
+
+    alpha-engine-config-I15808 (Brian 2026-12-17): the book is built at the
+    open, and one still absent at :data:`BOOK_DUE_BY` pages. Never for a day
+    that is done, a held day (:func:`_held_page` owns it), or a day this
+    watchdog already restarted or started the session (its notice said so).
+    """
+    if BOOK_ABSENT in f.reported or f.book == "present" or not BOOK_DUE_BY <= local.time():
+        return None
+    if _finished(f) is not None or held_reason(f.run) is not None:
+        return None
+    if f.restarts or f.held_retries:
+        return None
+    state, detail = f.kill_switch
+    auto_fix = (
+        f"none: the kill switch is {state} ({detail}), so the watchdog does not restart it"
+        if state != "clear"
+        else SESSION_WATCHDOG_AUTO_FIX
+    )
+    book = "is absent" if f.book == "absent" else "could not be read"
+    return Decision(
+        "page_book",
+        f"at {_hm(f.now)} ET today's order book {book}, due by {BOOK_DUE_BY:%H:%M} ET; "
+        f"{_where(f, local)}",
+        report=BOOK_ABSENT,
+        auto_fix=auto_fix,
+    )
+
+
 def _problem(f: Facts, local: dt.datetime, last: dt.datetime) -> tuple[Action, str] | Decision:
     """``(restart|start, why)`` for a dead or stalled session, else the Decision that ends it.
 
@@ -568,6 +645,8 @@ def decide(f: Facts) -> Decision:
         # Outside the restart window a held session is still announced, from
         # the session's own start to the close (alpha-engine-config-I14646).
         page = _held_page(f, local, last_at) if PAGE_OPEN <= local.time() < close.time() else None
+        if page is None and local.time() <= last:
+            page = _book_page(f, local)
         if page is not None:
             return page
         return Decision(
@@ -575,7 +654,9 @@ def decide(f: Facts) -> Decision:
         )
     found = early if early is not None else _problem(f, local, last_at)
     if isinstance(found, Decision):
-        return found
+        # A missing book pages only when nothing else is to be done or said.
+        page = _book_page(f, local) if found.action == "none" else None
+        return found if page is None else page
     action, why = found
     state, detail = f.kill_switch
     if state != "clear":
@@ -857,6 +938,19 @@ def message(
                 f"at once after that: {command}"
             ),
         ), d.auto_fix
+    if d.action == "page_book":
+        body = f"*v2 order book MISSING at {BOOK_DUE_BY:%H:%M} ET*\nWhy: {d.reason}."
+        return brief_alert(
+            body,
+            CONSOLE_URL,
+            impact="no order the day's book needs goes out until the book is written",
+            auto_fix=d.auto_fix,
+            action=(
+                "nothing unless a later notice says the watchdog cannot restart the session; "
+                "the stalled step is on runs/trader.session/<day>/progress.json. "
+                f"To start a session that is not running: {command}"
+            ),
+        ), d.auto_fix
     if d.action == "retry_held":
         auto_fix = (
             f"started the session again at {at} ET (held retry {held_retries} of "
@@ -982,7 +1076,7 @@ def act(
             state.reported[:] = [r for r in state.reported if r not in DOWN_REPORTS]
             save_state(state_path, state)
         return Outcome(d, delivered)
-    if d.action in ("hold", "give_up", "page_held"):
+    if d.action in ("hold", "give_up", "page_held", "page_book"):
         if d.report in state.reported:
             return Outcome(d)
         text, auto_fix = message(
