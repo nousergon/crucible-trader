@@ -61,7 +61,7 @@ import logging
 import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 from crucible.features import DEFAULT_FEATURE_VERSION
@@ -69,6 +69,7 @@ from crucible.features.compute import read_features
 from crucible.keys import features_key
 from crucible.store import Store
 from krepis.trading_calendar import previous_trading_day
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from crucible_trader.books_retention import lock_books_records
 from crucible_trader.construction import TargetBook
@@ -120,6 +121,40 @@ _SHARE_EPSILON = 1e-6
 
 #: The exchange's clock, for the reader-facing build time.
 _ET = ZoneInfo("America/New_York")
+
+
+_BookAction = Literal[
+    "enter", "exit", "increase", "reduce", "hold", "not_selected", "ineligible", "cash", "benchmark"
+]
+
+
+class _OrderBookRow(BaseModel):
+    """The producer's row contract for a current order_book.v1 document."""
+
+    model_config = ConfigDict(strict=True)
+
+    ticker: str = Field(min_length=1)
+    sector: str
+    alpha: float | None
+    alpha_rank: int | None
+    eligible: bool | None
+    previous_weight: float
+    target_weight: float
+    weight_change: float
+    target_notional_usd: float
+    previous_weight_pct: float
+    target_weight_pct: float
+    weight_change_pct: float
+    action: _BookAction
+    held_sessions: int | None
+    sector_label: str | None
+    previous_shares: int | None
+    target_shares: int | None
+    share_price_usd: float | None
+    trade_shares: int | None
+    trade_notional_usd: float | None
+    avg_cost_usd: float | None
+    book_position: int = Field(ge=1)
 
 
 @dataclass(frozen=True)
@@ -230,11 +265,10 @@ def order_book_rows(document: object, trading_day: str) -> list[dict[str, Any]]:
     rows = fields.get("rows")
     if fields.get("trading_day") != trading_day or not isinstance(rows, list):
         raise ValueError(f"not the {trading_day} order book")
-    return [
-        cast("dict[str, Any]", r)  # pyright: ignore[reportExplicitAny]  # JSON row
-        for r in cast("list[object]", rows)
-        if isinstance(r, dict)
-    ]
+    for index, row in enumerate(cast("list[object]", rows)):
+        if not isinstance(row, dict):
+            raise ValueError(f"invalid order book row {index}: expected an object")
+    return cast("list[dict[str, Any]]", rows)  # pyright: ignore[reportExplicitAny]  # JSON rows
 
 
 def order_book_session_date(document: object, trading_day: str) -> dt.date:
@@ -247,7 +281,7 @@ def order_book_session_date(document: object, trading_day: str) -> dt.date:
     compares the answer to that session: a book filed under the right key but
     built for another session is not it. Raises ``ValueError`` otherwise.
     """
-    order_book_rows(document, trading_day)
+    rows = order_book_rows(document, trading_day)
     fields = cast("dict[str, object]", document)
     version = fields.get("schema_version")
     if version != ORDER_BOOK_SCHEMA_VERSION:
@@ -255,10 +289,24 @@ def order_book_session_date(document: object, trading_day: str) -> dt.date:
     stamp = fields.get("session_date")
     if not isinstance(stamp, str):
         raise ValueError(f"session_date {stamp!r} is not an ISO day")
-    return dt.date.fromisoformat(stamp)
+    session = dt.date.fromisoformat(stamp)
+    for index, row in enumerate(rows):
+        try:
+            _OrderBookRow.model_validate(row)
+        except ValidationError as exc:
+            raise ValueError(
+                f"invalid order book row {index}: fields do not match {ORDER_BOOK_SCHEMA_VERSION}"
+            ) from exc
+    return session
 
 
-def _action(*, previous: float, target: float, eligible: bool, sentinel: str | None) -> str:
+def _action(
+    *,
+    previous: float,
+    target: float,
+    eligible: bool,
+    sentinel: Literal["cash", "benchmark"] | None,
+) -> _BookAction:
     """One word for what the book does with the name.
 
     ``enter`` / ``exit`` / ``increase`` / ``reduce`` / ``hold`` when the name
@@ -320,8 +368,16 @@ def order_book_document(
     )
     rank = {t: i + 1 for i, t in enumerate(ranked)}
 
-    rows: list[dict[str, Any]] = []  # pyright: ignore[reportExplicitAny]  # JSON rows
-    for ticker, sector in zip(universe.tickers, universe.sectors, strict=True):
+    ordered = sorted(
+        zip(universe.tickers, universe.sectors, strict=True),
+        key=lambda name: (
+            -float(book.weights.get(name[0], 0.0)),
+            rank.get(name[0], 10**9),
+            name[0],
+        ),
+    )
+    rows: list[_OrderBookRow] = []
+    for position, (ticker, sector) in enumerate(ordered, start=1):
         sentinel = "cash" if ticker == cash else "benchmark" if ticker == benchmark else None
         target = float(book.weights.get(ticker, 0.0))
         prior = float(previous.get(ticker, 0.0))
@@ -338,56 +394,54 @@ def order_book_document(
             None if held_shares is None or book_shares is None else book_shares - held_shares
         )
         rows.append(
-            {
-                "ticker": ticker,
-                "sector": sector,
-                "alpha": alpha.get(ticker),
-                "alpha_rank": rank.get(ticker),
-                "eligible": eligible.get(ticker),
-                "previous_weight": prior,
-                "target_weight": target,
-                "weight_change": target - prior,
-                "target_notional_usd": round(target * book.portfolio_notional_usd, 2),
+            _OrderBookRow(
+                ticker=ticker,
+                sector=sector,
+                alpha=alpha.get(ticker),
+                alpha_rank=rank.get(ticker),
+                eligible=eligible.get(ticker),
+                previous_weight=prior,
+                target_weight=target,
+                weight_change=target - prior,
+                target_notional_usd=round(target * book.portfolio_notional_usd, 2),
                 # The same weights in percent, for a reader (the console page).
-                "previous_weight_pct": round(prior * 100.0, 3),
-                "target_weight_pct": round(target * 100.0, 3),
-                "weight_change_pct": round((target - prior) * 100.0, 3),
-                "action": _action(
+                previous_weight_pct=round(prior * 100.0, 3),
+                target_weight_pct=round(target * 100.0, 3),
+                weight_change_pct=round((target - prior) * 100.0, 3),
+                action=_action(
                     previous=prior,
                     target=target,
                     eligible=bool(eligible.get(ticker, False)),
                     sentinel=sentinel,
                 ),
-                "held_sessions": (
+                held_sessions=(
                     None
                     if sentinel is not None
                     else int(ages.get(ticker, 0)) + 1
                     if target > _ZERO
                     else 0
                 ),
-                "sector_label": None if sentinel is not None else labels.get(ticker),
-                "previous_shares": held_shares,
-                "target_shares": book_shares,
-                "share_price_usd": price,
+                sector_label=None if sentinel is not None else labels.get(ticker),
+                previous_shares=held_shares,
+                target_shares=book_shares,
+                share_price_usd=price,
                 # The size of the day's trade, signed (+ buy, - sell), so a
                 # reader sees the trade rather than two holdings to subtract.
-                "trade_shares": trade_shares,
-                "trade_notional_usd": (
+                trade_shares=trade_shares,
+                trade_notional_usd=(
                     None
                     if trade_shares is None or price is None
                     else round(trade_shares * price, 2)
                 ),
                 # The broker's average cost of the shares held into the session:
                 # what a sale today realizes its gain or loss against.
-                "avg_cost_usd": avg_cost,
-            }
+                avg_cost_usd=avg_cost,
+                book_position=position,
+            )
         )
-    rows.sort(key=lambda r: (-r["target_weight"], r["alpha_rank"] or 10**9, r["ticker"]))
-    for position, row in enumerate(rows, start=1):
-        row["book_position"] = position  # 1 is the largest target
     counts: dict[str, int] = {}
     for r in rows:
-        counts[r["action"]] = counts.get(r["action"], 0) + 1
+        counts[r.action] = counts.get(r.action, 0) + 1
     return {
         "schema_version": ORDER_BOOK_SCHEMA_VERSION,
         "trading_day": book.trading_day,
@@ -418,14 +472,12 @@ def order_book_document(
         "share_basis": None if shares is None else "router_plan",
         "summary": {
             "names": len(rows),
-            "positions": sum(
-                1 for r in rows if r["target_weight"] > _ZERO and r["action"] != "cash"
-            ),
+            "positions": sum(1 for r in rows if r.target_weight > _ZERO and r.action != "cash"),
             "cash_weight": float(book.weights.get(cash, 0.0)),
             "cash_weight_pct": round(float(book.weights.get(cash, 0.0)) * 100.0, 3),
             "actions": dict(sorted(counts.items())),
         },
-        "rows": rows,
+        "rows": [row.model_dump() for row in rows],
     }
 
 

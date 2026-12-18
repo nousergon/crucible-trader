@@ -482,6 +482,11 @@ BOOK_KEY = f"trader/order_books/{DAY}.json"
         (None, True, f"Could not read {BOOK_KEY} (InternalError)"),
         ({}, False, f"Order book for {DAY} not usable (not the {DAY} order book)"),
         (
+            {**BOOK, "rows": [None]},
+            False,
+            f"Order book for {DAY} not usable (invalid order book row 0: expected an object)",
+        ),
+        (
             # Filed under today's key, built (late) for the session before it.
             {**BOOK, "session_date": DAY, "written_at_utc": "2026-11-10T15:41:00Z"},
             False,

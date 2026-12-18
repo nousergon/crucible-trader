@@ -20,6 +20,7 @@ from crucible_trader.order_book import (
     held_sessions_from_order_books,
     order_book_document,
     order_book_key,
+    order_book_session_date,
     record_order_book,
     sector_labels,
 )
@@ -476,6 +477,7 @@ def test_the_session_date_is_the_exchange_day_the_book_was_written() -> None:
         target_book(), previous_weights=None, written_at_utc="2026-12-09T14:54:05Z"
     )
     assert doc["session_date"] == "2026-12-09"
+    assert order_book_session_date(doc, doc["trading_day"]).isoformat() == doc["session_date"]
 
 
 def test_a_resize_the_plan_left_inside_the_band_reads_as_the_shares_held() -> None:

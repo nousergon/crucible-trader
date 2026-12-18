@@ -1319,6 +1319,12 @@ def test_the_09_35_page_end_to_end(tmp_path: Path) -> None:
     ("objects", "failing", "problem"),
     [
         ({BOOK_KEY: {}}, (), f"not the {DAY} order book"),
+        ({BOOK_KEY: {**TODAYS_BOOK, "rows": [None]}}, (), "invalid order book row 0"),
+        (
+            {BOOK_KEY: {**TODAYS_BOOK, "rows": [{"ticker": "AAA", "target_weight": "0.5"}]}},
+            (),
+            "invalid order book row 0: fields do not match",
+        ),
         (
             {BOOK_KEY: OTHER_SESSION_BOOK},
             (),
