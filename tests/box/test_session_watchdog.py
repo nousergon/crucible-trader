@@ -14,10 +14,12 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
+from order_book_fixture import target_book
 
 from crucible_trader.box import session_watchdog as w
 from crucible_trader.box.market_alert import Unit
 from crucible_trader.box.trade_alert import Store
+from crucible_trader.order_book import order_book_document
 
 NY = ZoneInfo("America/New_York")
 TODAY = dt.date(2026, 11, 11)  # Wednesday; the session serves Tuesday 2026-11-10
@@ -578,7 +580,7 @@ def _tick(
     objects: dict[str, Any] | None = None,
 ) -> w.Outcome:
     return w.tick(
-        _store({BOOK_KEY: {}, **(objects or {})}),
+        _store({BOOK_KEY: TODAYS_BOOK, **(objects or {})}),
         now=now or _at(12, 0),
         run=box,
         send=sends,
@@ -984,6 +986,19 @@ def test_main_pages_from_the_session_start(monkeypatch: pytest.MonkeyPatch) -> N
 # --- a missing book is judged from 09:31 (alpha-engine-config-I15808) ---------------
 
 BOOK_KEY = f"trader/order_books/{DAY}.json"
+
+
+def _book(written: dt.datetime) -> dict[str, Any]:
+    """The decision day's book as the producer writes it, built at ``written``."""
+    return order_book_document(
+        target_book(DAY), previous_weights=None, written_at_utc=_iso(written)
+    )
+
+
+#: Today's book (session 2026-11-11), and one filed under the same key but built
+#: for the session before it.
+TODAYS_BOOK = _book(_at(9, 52))
+OTHER_SESSION_BOOK = _book(_at(9, 52, dt.date(2026, 11, 10)))
 PROGRESS_KEY = f"runs/trader.session/{DAY}/progress.json"
 
 
@@ -1102,7 +1117,7 @@ def test_a_stalled_start_is_restarted_end_to_end_with_its_journal_saved(tmp_path
 def test_a_present_or_unreadable_book_is_left_to_the_other_rules(tmp_path: Path) -> None:
     """Never restarted early; an unreadable book is unknown, so it is paged (09:35 rule)."""
     for objects, failing, action in (
-        ({BOOK_KEY: {"rows": []}}, (), "none"),
+        ({BOOK_KEY: TODAYS_BOOK}, (), "none"),
         ({}, (f"crucible/{BOOK_KEY}",), "page_book"),
     ):
         box, sends = _Box(dict(RUNNING.props)), _Sends()
@@ -1166,8 +1181,9 @@ def test_a_book_absent_at_09_35_pages_once_with_where_the_session_is() -> None:
     stepped = w.decide_book(_due(progress=_progress(("gateway_connected", _at(9, 31)))))
     assert stepped is not None
     assert "its last start-up step was gateway_connected at 09:31 ET" in stepped.reason
-    unreadable = w.decide_book(_due(book="unreadable"))
-    assert unreadable is not None and "could not be read" in unreadable.reason
+    unreadable = w.decide_book(_due(book="unreadable", book_problem="the read failed: x"))
+    assert unreadable is not None
+    assert "today's order book is not usable (the read failed: x)" in unreadable.reason
 
 
 @pytest.mark.parametrize(
@@ -1250,18 +1266,20 @@ def test_the_09_35_page_end_to_end(tmp_path: Path) -> None:
     assert "You:" in text and "systemctl start --no-block" in text and auto_fix in text
     state = json.loads((tmp_path / "2026-11-11.json").read_text())
     assert w.BOOK_ABSENT in state["reported"]
-    # A watch can be fresh while the book is unreadable. Keep the alarm open.
-    unreadable = _store(
-        {f"{w.ENTRY_WATCH_PREFIX}{DAY}.json": _watch(updated=_at(9, 45))},
-        failing=[f"crucible/{BOOK_KEY}"],
-    )
-    for minute in (45, 50):
-        outcome = w.tick(unreadable, now=_at(9, minute), run=box, send=sends, state_dir=tmp_path)
+    # A watch can be fresh while the book is unreadable, empty or another
+    # session's. None of them is today's book: keep the alarm open.
+    watch = {f"{w.ENTRY_WATCH_PREFIX}{DAY}.json": _watch(updated=_at(9, 45))}
+    for minute, store in (
+        (45, _store(watch, failing=[f"crucible/{BOOK_KEY}"])),
+        (50, _store({**watch, BOOK_KEY: {}})),
+        (55, _store({**watch, BOOK_KEY: OTHER_SESSION_BOOK})),
+    ):
+        outcome = w.tick(store, now=_at(9, minute), run=box, send=sends, state_dir=tmp_path)
         assert outcome.decision.action == "none" and len(sends.sent) == 1
         assert w.load_state(tmp_path / f"{TODAY}.json").reported == [w.BOOK_ABSENT]
 
-    # Reading the book closes the alarm even if there is no entry watch yet.
-    present = _store({BOOK_KEY: {}})
+    # Reading today's book closes the alarm even if there is no entry watch yet.
+    present = _store({BOOK_KEY: TODAYS_BOOK})
     young = _Box(dict(_session(started=_at(9, 51)).props))
     for minute in (55, 56):
         w.tick(present, now=_at(9, minute), run=young, send=sends, state_dir=tmp_path)
@@ -1270,6 +1288,33 @@ def test_the_09_35_page_end_to_end(tmp_path: Path) -> None:
         w.BOOK_ABSENT,
         w.BOOK_RECOVERED,
     ]
+
+
+@pytest.mark.parametrize(
+    ("objects", "failing", "problem"),
+    [
+        ({BOOK_KEY: {}}, (), f"not the {DAY} order book"),
+        (
+            {BOOK_KEY: OTHER_SESSION_BOOK},
+            (),
+            "it is the book for session 2026-11-10, not 2026-11-11",
+        ),
+        ({BOOK_KEY: {**TODAYS_BOOK, "session_date": None}}, (), "session_date None is not"),
+        ({BOOK_KEY: {**TODAYS_BOOK, "schema_version": "x"}}, (), "schema_version 'x' is not"),
+        ({}, (f"crucible/{BOOK_KEY}",), "the read failed: InternalError"),
+    ],
+)
+def test_a_document_that_is_not_todays_book_pages_even_beside_a_complete_watch(
+    tmp_path: Path, objects: dict[str, Any], failing: tuple[str, ...], problem: str
+) -> None:
+    """The producer's own check decides; a completed watch never stands in for the book."""
+    watch = {f"{w.ENTRY_WATCH_PREFIX}{DAY}.json": _watch("complete", _at(9, 34))}
+    store = _store({**objects, **watch}, failing=failing)
+    box, sends = _Box(dict(RUNNING.props)), _Sends()
+    page = w.tick(store, now=_at(9, 35), run=box, send=sends, state_dir=tmp_path, command=CMD)
+    assert page.decision.action == "page_book" and page.delivered
+    assert f"today's order book is not usable ({problem}" in page.decision.reason
+    assert len(sends.sent) == 1 and box.actions == []
 
 
 def test_an_undelivered_book_page_is_sent_again(tmp_path: Path) -> None:

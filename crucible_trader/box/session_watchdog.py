@@ -46,12 +46,19 @@ restarted at the 09:40 tick.
 ruling of 2026-12-17: the book keeps being built at the open, and a missing one
 pages at 09:35). The first tick at or after :data:`BOOK_DUE_BY` (the time the
 open notice calls a later book LATE) that finds no order book for the day, or
-one it cannot read, sends one push notice (:data:`BOOK_ABSENT`) per day. It
-says where the session is and what the watchdog does next. Held and finished
-sessions retain their own reporting. The deadline notice is retried until
-delivered, independently of any restart or restart notice. Once a page has
-gone out, a successful read of the day's book triggers one recovery notice.
-The 09:40 open checklist reminds readers of an outstanding book deadline.
+one it cannot use, sends one push notice (:data:`BOOK_ABSENT`) per day. It
+says where the session is and what the watchdog does next. A document counts
+as the book only when the producer's own check (crucible-trader
+``order_book.order_book_session_date``) reads it as the decision day's
+``order_book.v1`` book and its ``session_date`` is the session being watched:
+``{}``, a malformed document or a book built for another session is unusable,
+never present. A held session keeps its own page, and a session whose run
+record is ok with no book at all is paged by its own ``FAIL`` book metric; a
+completed watch never stands in for the book. The deadline notice is retried
+until delivered, independently of any restart or restart notice. Once a page
+has gone out, a read of today's book that passes that check triggers one
+recovery notice. The 09:40 open checklist reminds readers of an outstanding
+book deadline.
 
 **The journal is kept before a restart.** Before it restarts or starts the
 session, the watchdog copies the last :data:`JOURNAL_LINES` lines of the
@@ -168,6 +175,7 @@ from crucible_trader.box.trade_alert import (
     open_store,
     read_env_file,
 )
+from crucible_trader.order_book import order_book_session_date
 from crucible_trader.session_progress import BOOK_SAVED, journal_key, progress_key
 
 logger = logging.getLogger(__name__)
@@ -251,7 +259,8 @@ def _run(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
 
 #: ``clear``; ``engaged`` (with the reason); ``unreadable`` (read as engaged).
 Gate = tuple[Literal["clear", "engaged", "unreadable"], str]
-#: Today's order book: written, plainly absent, or not readable either way.
+#: Today's order book: written and today's, plainly absent, or not usable
+#: (not readable, not an order book, or built for another session).
 BookState = Literal["present", "absent", "unreadable"]
 
 
@@ -275,6 +284,8 @@ class Facts:
     #: Today's order book (alpha-engine-config-I15808). The default never
     #: triggers the missing-book rule.
     book: BookState = "present"
+    #: Why an ``unreadable`` book is not usable, for the page.
+    book_problem: str = ""
     #: The session's start-up progress record, ``None`` when absent.
     progress: Doc | None = None
     #: ``False`` when the progress record could not be read (other than absent).
@@ -522,15 +533,17 @@ def decide_book(f: Facts) -> Decision | None:
                 report=BOOK_RECOVERED,
             )
         return None
-    if BOOK_ABSENT in f.reported or _finished(f) is not None or held_reason(f.run) is not None:
+    if BOOK_ABSENT in f.reported or held_reason(f.run) is not None:
         return None
+    if f.book == "absent" and f.run is not None and f.run.get("status") == "ok":
+        return None  # finished without writing it: its own FAIL book metric reports that
     state, detail = f.kill_switch
     auto_fix = (
         f"none: the kill switch is {state} ({detail}), so the watchdog does not restart it"
         if state != "clear"
         else SESSION_WATCHDOG_AUTO_FIX
     )
-    book = "is absent" if f.book == "absent" else "could not be read"
+    book = "is absent" if f.book == "absent" else f"is not usable ({f.book_problem})"
     return Decision(
         "page_book",
         f"at {_hm(f.now)} ET today's order book {book}, due by {BOOK_DUE_BY:%H:%M} ET; "
@@ -876,6 +889,9 @@ def gather(store: Store, *, now: dt.datetime, state: State, run: Runner = _run) 
     watch, _ = store.read(f"{ENTRY_WATCH_PREFIX}{day}.json")
     record, _ = store.read(f"{RUNS_PREFIX}{day}/run.json")
     book, book_reason = store.read(f"{ORDER_BOOK_PREFIX}{day}.json")
+    book_state, book_problem = _book_state(
+        book, book_reason, day=day, session=now.astimezone(NEW_YORK).date()
+    )
     progress, progress_reason = store.read(progress_key(day))
     return Facts(
         now=now,
@@ -889,7 +905,8 @@ def gather(store: Store, *, now: dt.datetime, state: State, run: Runner = _run) 
         restarts=restarts_used(state),
         reported=frozenset(state.reported),
         held_retries=held_retries_used(state),
-        book=_book_state(book, book_reason),
+        book=book_state,
+        book_problem=book_problem,
         progress=progress,
         progress_readable=progress_reason is None or progress_reason in _ABSENT,
     )
@@ -899,10 +916,24 @@ def gather(store: Store, *, now: dt.datetime, state: State, run: Runner = _run) 
 _ABSENT = ("AccessDenied", "403")
 
 
-def _book_state(doc: Doc | None, reason: str | None) -> BookState:
-    if doc is not None:
-        return "present"
-    return "absent" if reason is None or reason in _ABSENT else "unreadable"
+def _book_state(
+    doc: Doc | None, reason: str | None, *, day: str, session: dt.date
+) -> tuple[BookState, str]:
+    """``(state, problem)`` of the document at the decision ``day``'s book key.
+
+    ``present`` only for ``day``'s order book built for ``session``, by the
+    producer's own check (:func:`order_book_session_date`)."""
+    if doc is None:
+        if reason is None or reason in _ABSENT:
+            return "absent", ""
+        return "unreadable", f"the read failed: {reason}"
+    try:
+        traded = order_book_session_date(doc, day)
+    except ValueError as exc:
+        return "unreadable", str(exc)
+    if traded != session:
+        return "unreadable", f"it is the book for session {traded}, not {session}"
+    return "present", ""
 
 
 # --- messages -------------------------------------------------------------------
