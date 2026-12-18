@@ -33,3 +33,20 @@ def target_book(trading_day: str = "2026-11-05") -> TargetBook:
         alpha={"AAA": 0.02, "BBB": 0.01, "CCC": 0.015, "DDD": -0.01, "SPY": 0.0, "$CASH": 0.0},
         eligible={"AAA": True, "BBB": True, "CCC": True, "DDD": False, "SPY": False, "$CASH": True},
     )
+
+
+def invalid_book_rows(
+    rows: list[dict[str, object]],
+) -> list[tuple[list[dict[str, object]], str]]:
+    row = rows[0]
+    return [
+        ([], "invalid order book rows: List should have at least 1 item after validation, not 0"),
+        ([row, row], "invalid order book rows: Value error, duplicate symbols"),
+        *[
+            (
+                [{**row, "target_weight": weight}],
+                "invalid order book row 0: fields do not match order_book.v1",
+            )
+            for weight in (float("nan"), float("inf"), float("-inf"))
+        ],
+    ]

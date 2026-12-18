@@ -14,7 +14,7 @@ from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
-from order_book_fixture import target_book
+from order_book_fixture import invalid_book_rows, target_book
 
 from crucible_trader.box import session_watchdog as w
 from crucible_trader.box.market_alert import Unit
@@ -1325,6 +1325,10 @@ def test_the_09_35_page_end_to_end(tmp_path: Path) -> None:
             (),
             "invalid order book row 0: fields do not match",
         ),
+        *[
+            ({BOOK_KEY: {**TODAYS_BOOK, "rows": rows}}, (), detail)
+            for rows, detail in invalid_book_rows(TODAYS_BOOK["rows"])
+        ],
         (
             {BOOK_KEY: OTHER_SESSION_BOOK},
             (),
@@ -1346,6 +1350,9 @@ def test_a_document_that_is_not_todays_book_pages_even_beside_a_complete_watch(
     assert page.decision.action == "page_book" and page.delivered
     assert f"today's order book is not usable ({problem}" in page.decision.reason
     assert len(sends.sent) == 1 and box.actions == []
+    outcome = w.tick(store, now=_at(9, 36), run=box, send=sends, state_dir=tmp_path)
+    assert outcome.decision.action == "none" and len(sends.sent) == 1
+    assert w.load_state(tmp_path / f"{TODAY}.json").reported == [w.BOOK_ABSENT]
 
 
 def test_an_undelivered_book_page_is_sent_again(tmp_path: Path) -> None:

@@ -61,7 +61,7 @@ import logging
 import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, Self, cast
 from zoneinfo import ZoneInfo
 
 from crucible.features import DEFAULT_FEATURE_VERSION
@@ -69,7 +69,15 @@ from crucible.features.compute import read_features
 from crucible.keys import features_key
 from crucible.store import Store
 from krepis.trading_calendar import previous_trading_day
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    RootModel,
+    ValidationError,
+    model_validator,
+)
 
 from crucible_trader.books_retention import lock_books_records
 from crucible_trader.construction import TargetBook
@@ -139,7 +147,7 @@ class _OrderBookRow(BaseModel):
     alpha_rank: int | None
     eligible: bool | None
     previous_weight: float
-    target_weight: float
+    target_weight: FiniteFloat
     weight_change: float
     target_notional_usd: float
     previous_weight_pct: float
@@ -271,6 +279,16 @@ def order_book_rows(document: object, trading_day: str) -> list[dict[str, Any]]:
     return cast("list[dict[str, Any]]", rows)  # pyright: ignore[reportExplicitAny]  # JSON rows
 
 
+class _OrderBookRows(RootModel[Annotated[list[_OrderBookRow], Field(min_length=1)]]):
+    """The producer's collection contract for a current order_book.v1 book."""
+
+    @model_validator(mode="after")
+    def unique_tickers(self) -> Self:
+        if len({row.ticker for row in self.root}) != len(self.root):
+            raise ValueError("duplicate symbols")
+        return self
+
+
 def order_book_session_date(document: object, trading_day: str) -> dt.date:
     """The session ``document`` trades (its ``session_date``), when it is
     ``trading_day``'s `order_book.v1` book.
@@ -290,13 +308,17 @@ def order_book_session_date(document: object, trading_day: str) -> dt.date:
     if not isinstance(stamp, str):
         raise ValueError(f"session_date {stamp!r} is not an ISO day")
     session = dt.date.fromisoformat(stamp)
-    for index, row in enumerate(rows):
-        try:
-            _OrderBookRow.model_validate(row)
-        except ValidationError as exc:
+    try:
+        _OrderBookRows.model_validate(rows)
+    except ValidationError as exc:
+        error = exc.errors()[0]
+        location = error["loc"]
+        if location:
             raise ValueError(
-                f"invalid order book row {index}: fields do not match {ORDER_BOOK_SCHEMA_VERSION}"
+                f"invalid order book row {location[0]}: fields do not match "
+                f"{ORDER_BOOK_SCHEMA_VERSION}"
             ) from exc
+        raise ValueError(f"invalid order book rows: {error['msg']}") from exc
     return session
 
 
@@ -439,8 +461,9 @@ def order_book_document(
                 book_position=position,
             )
         )
+    validated = _OrderBookRows(rows)
     counts: dict[str, int] = {}
-    for r in rows:
+    for r in validated.root:
         counts[r.action] = counts.get(r.action, 0) + 1
     return {
         "schema_version": ORDER_BOOK_SCHEMA_VERSION,
@@ -477,7 +500,7 @@ def order_book_document(
             "cash_weight_pct": round(float(book.weights.get(cash, 0.0)) * 100.0, 3),
             "actions": dict(sorted(counts.items())),
         },
-        "rows": [row.model_dump() for row in rows],
+        "rows": validated.model_dump(),
     }
 
 

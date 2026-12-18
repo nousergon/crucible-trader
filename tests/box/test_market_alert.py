@@ -14,9 +14,11 @@ from typing import Any
 
 import pytest
 from krepis.telegram import INFORMATIONAL
+from order_book_fixture import invalid_book_rows, target_book
 
 from crucible_trader.box import market_alert as m
 from crucible_trader.box.trade_alert import Store
+from crucible_trader.order_book import order_book_document
 
 # Wednesday 2026-11-11: the session trades the book of Tuesday 2026-11-10.
 OPEN_AT = dt.datetime(2026, 11, 11, 14, 40, tzinfo=dt.UTC)  # 09:40 ET
@@ -65,13 +67,9 @@ class _S3:
 
 
 BOOK = {
-    # The producer's identity fields (crucible_trader.order_book): the decision
-    # day's order_book.v1 book, built for the 2026-11-11 session.
-    "schema_version": "order_book.v1",
-    "trading_day": DAY,
-    "session_date": "2026-11-11",
-    "rows": [],
-    "written_at_utc": "2026-11-11T13:41:00Z",
+    **order_book_document(
+        target_book(DAY), previous_weights=None, written_at_utc="2026-11-11T13:41:00Z"
+    ),
     "stage": "pre_open",
     "summary": {"actions": {"enter": 2, "exit": 1, "increase": 1, "hold": 3, "ineligible": 800}},
 }
@@ -486,6 +484,10 @@ BOOK_KEY = f"trader/order_books/{DAY}.json"
             False,
             f"Order book for {DAY} not usable (invalid order book row 0: expected an object)",
         ),
+        *[
+            ({**BOOK, "rows": rows}, False, f"Order book for {DAY} not usable ({detail})")
+            for rows, detail in invalid_book_rows(BOOK["rows"])
+        ],
         (
             # Filed under today's key, built (late) for the session before it.
             {**BOOK, "session_date": DAY, "written_at_utc": "2026-11-10T15:41:00Z"},
