@@ -46,8 +46,8 @@ neither re-derives them:
    never raises: any failure falls back to the uptime classification.
 6. **A build IB is about to retire is reported before the date.** IB warning
    2172 on any connect here is reported by :mod:`crucible_trader.ib_desupport`
-   after the connect returns: a WARNING log and an ops alert from 45 days out,
-   paging from 14.
+   after the connect returns, on a daemon thread the connect never waits on: a
+   WARNING log and an ops alert from 45 days out, paging from 14.
 
 The SDK is `ib_async` (the maintained successor of `ib_insync`, which the v1
 executor used), declared as this package's `ib` extra and imported lazily so the
@@ -400,7 +400,8 @@ def _attempt_session(
     IB warning 2172 (the gateway build will be desupported) is recorded during
     the connect and reported once the connect has returned or raised
     (:func:`crucible_trader.ib_desupport.desupport_watch`), never inside the
-    SDK callback, through ``desupport_alert``."""
+    SDK callback, through ``desupport_alert`` on a daemon thread this connect
+    does not wait on."""
     seen: list[int] = []
 
     def on_error(_req_id: Any, code: Any, *_rest: Any) -> None:

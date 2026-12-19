@@ -24,12 +24,14 @@ non-essential one is a single attempt.
 through :func:`krepis.alerts.publish` with an explicit severity and source, for
 a condition that has a dedup key (IB warning 2172, alpha-engine-config-I16368).
 
-Nothing here raises on a failed send: each function returns whether the message
-was delivered, and logs why not.
+Nothing here raises on a failed send: each Telegram sender returns whether the
+message was delivered, :func:`send_ops_alert` returns a :class:`Delivery`, and
+each logs why not.
 """
 
 from __future__ import annotations
 
+import enum
 import logging
 import os
 from datetime import UTC, datetime
@@ -230,6 +232,18 @@ def send_trading_notice(message: str, *, auto_fix: str, silent: bool = False) ->
     return False
 
 
+class Delivery(enum.Enum):
+    """The outcome of one :func:`send_ops_alert` publish."""
+
+    #: A channel confirmed this publish.
+    DELIVERED = "delivered"
+    #: Not sent because the dedup window or an operator mute held it: an earlier
+    #: publish of the same key was delivered, or the operator silenced it.
+    HELD = "held"
+    #: Sent nowhere: every channel failed, or the publish raised. Retry it.
+    FAILED = "failed"
+
+
 def send_ops_alert(
     message: str,
     *,
@@ -237,16 +251,17 @@ def send_ops_alert(
     source: str,
     dedup_key: str,
     dedup_window_min: int,
-) -> bool:
+) -> Delivery:
     """Publish an operator alert through :func:`krepis.alerts.publish`.
 
     ``error`` and ``critical`` page the operator chat and go to SNS. Any other
     severity goes to SNS and the alert intake only: it is a record, not a page.
 
-    True only when a channel confirmed THIS publish. A publish held by the
-    dedup window or by an operator mute returns False, as does one that
-    reached no channel; krepis records the dedup marker only after a confirmed
-    delivery, so the caller's next attempt retries an undelivered alert.
+    :attr:`Delivery.DELIVERED` only when a channel confirmed THIS publish.
+    :attr:`Delivery.HELD` when the dedup window or an operator mute held it,
+    which is not a failure. :attr:`Delivery.FAILED` when it reached no channel or
+    the publish raised; krepis records the dedup marker only after a confirmed
+    delivery, so the caller's next attempt retries a failed alert.
     """
     from krepis import alerts
 
@@ -267,12 +282,12 @@ def send_ops_alert(
         )
     except Exception as exc:  # noqa: BLE001 -- a sender never raises (module docstring)
         logger.error("Ops alert NOT published (%s): %s: %s", source, type(exc).__name__, exc)
-        return False
+        return Delivery.FAILED
     if result.dedup_skipped or result.muted:
         logger.info("Ops alert held (%s, key=%s): already delivered or muted", source, dedup_key)
-        return False
+        return Delivery.HELD
     if not result.any_ok:
         logger.error("Ops alert NOT delivered on any channel (%s, key=%s)", source, dedup_key)
-        return False
+        return Delivery.FAILED
     logger.info("Ops alert delivered (%s, key=%s)", source, dedup_key)
-    return True
+    return Delivery.DELIVERED

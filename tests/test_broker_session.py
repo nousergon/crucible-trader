@@ -6,12 +6,14 @@ import dataclasses
 import os
 import socket
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 from conftest import LONG_UPTIME_S
 from ib_fakes import FakeIB, FakeSdk
 
+from crucible_trader.box.notify import Delivery
 from crucible_trader.broker_session import (
     BOOT_GRACE_S,
     CONNECT_TIMEOUT_S,
@@ -746,20 +748,21 @@ class DesupportIB(FakeIB):
 
 
 class TestDesupportWarning:
-    def _alert(self, ib: DesupportIB, sent: list[tuple[str, dict]]):
-        def alert(message: str, **kwargs) -> bool:
+    def _alert(self, ib: DesupportIB, sent: list[tuple[str, dict]], done: threading.Event):
+        def alert(message: str, **kwargs) -> Delivery:
             # Reported after the SDK connect returned, never inside its callback.
             assert ib.events == ["connect returned"]
             sent.append((message, kwargs))
-            return True
+            done.set()
+            return Delivery.DELIVERED
 
         return alert
 
     def test_the_trader_session_reports_2172_after_the_connect(self, monkeypatch) -> None:
         import crucible_trader.ib_desupport as desupport
 
-        ib, sent = DesupportIB(), []
-        monkeypatch.setattr(desupport, "_default_alert", self._alert(ib, sent))
+        ib, sent, done = DesupportIB(), [], threading.Event()
+        monkeypatch.setattr(desupport, "_default_alert", self._alert(ib, sent, done))
         clock = FakeMonotonic()
         client = connect(
             ADDRESS,
@@ -771,11 +774,12 @@ class TestDesupportWarning:
             monotonic=clock,
         )
         assert client is ib and ib.errorEvent.handlers == []
+        assert done.wait(timeout=5), "reported on the publisher thread"
         ((message, kwargs),) = sent
         assert "20261215" in message and kwargs["source"] == "ibgateway_desupport"
 
     def test_an_explicit_sender_gets_the_report_even_when_the_connect_fails(self) -> None:
-        ib, sent = DesupportIB(drops=True), []
+        ib, sent, done = DesupportIB(drops=True), [], threading.Event()
         clock = FakeMonotonic()
         with pytest.raises(BrokerSessionUnavailableError):
             connect(
@@ -786,6 +790,7 @@ class TestDesupportWarning:
                 uptime=Uptime(LONG_UPTIME_S),
                 sleep=clock.sleep,
                 monotonic=clock,
-                desupport_alert=self._alert(ib, sent),
+                desupport_alert=self._alert(ib, sent, done),
             )
+        assert done.wait(timeout=5), "reported on the publisher thread"
         assert len(sent) == 1 and ib.errorEvent.handlers == []
