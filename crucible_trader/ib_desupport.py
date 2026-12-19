@@ -19,19 +19,31 @@ The contract matches the v1 executor's handler, so the two read the same:
   with a :data:`DEDUP_WINDOW_MIN` window. The source is shared too, so the
   trader and the executor together report a condition at most once a day per
   severity however many sessions connect.
-* The sender returns a :class:`~crucible_trader.box.notify.Delivery`. Only
+* The sender returns a :class:`~crucible_trader.alert_delivery.Delivery`. Only
   ``FAILED`` is a failure: the publisher records the dedup marker only after a
   confirmed delivery, so a failed alert is retried on the next connect. ``HELD``
   (the dedup window or an operator mute) means it was already delivered or
   silenced on purpose.
 
-The ``errorEvent`` callback only records the warning. :func:`desupport_watch`
-hands what it recorded to a daemon thread after the connect has returned or
-raised, and never waits for it: the publish can take minutes when AWS is
-degraded, and a connect (the kill switch, the order session) must not wait on
-an informational alert. A process that exits first drops the report; the next
-connect sees the warning again and retries. :func:`report_ib_warning` never
-raises.
+The ``errorEvent`` callback only records the warning and never raises. After
+the connect has returned or raised, :func:`desupport_watch` launches one
+detached child process per recorded warning, ``python -m
+crucible_trader.ib_desupport --replay=<text>``, and never waits for it. The
+child applies the same thresholds, severity and dedup key
+(:func:`report_ib_warning`) and publishes. A process, not a thread, because:
+
+* the publish can take minutes when AWS is degraded, and a connect (the kill
+  switch, the order session) must not wait on an informational alert;
+* krepis builds boto3 clients on botocore's default session, which is not
+  thread-safe, so a publish on a thread could break the trading thread's own
+  boto3 calls; the child shares nothing with its parent;
+* the child is in its own session with no inherited descriptors, so it outlives
+  a short job (the kill switch, the market notice) that exits first.
+
+The parent logs one INFO line per launch. A failed launch is logged and never
+reaches the connect; the next connect sees the warning again and retries.
+:func:`report_ib_warning` never raises. This module imports neither krepis nor
+the box senders until an alert is due, so the order path does not load them.
 """
 
 from __future__ import annotations
@@ -42,11 +54,12 @@ import datetime as dt
 import json
 import logging
 import re
-import threading
+import subprocess
+import sys
 from collections.abc import Callable, Generator, Sequence
 from typing import Protocol
 
-from crucible_trader.box.notify import Delivery
+from crucible_trader.alert_delivery import Delivery
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +82,10 @@ UPGRADE_STEP = (
     "install IBKR's current standalone IB Gateway build on the trader box "
     "(crucible-executor DOCS.md section 5)"
 )
+
+#: This module's import name, which the replay child runs (``__name__`` is
+#: ``__main__`` inside that child).
+_MODULE = "crucible_trader.ib_desupport"
 
 _DESUPPORT_DATE = re.compile(r"desupported\s+on\s+(\d{8})", re.IGNORECASE)
 
@@ -125,7 +142,7 @@ def report_ib_warning(
 ) -> Delivery | None:
     """Log and alert on IB warning 2172 when the desupport date is near.
 
-    The sender's :class:`~crucible_trader.box.notify.Delivery`, or None when no
+    The sender's :class:`~crucible_trader.alert_delivery.Delivery`, or None when no
     alert was due. ``FAILED`` when the check itself failed. Never raises.
     """
     try:
@@ -179,30 +196,38 @@ def report_ib_warning(
         return Delivery.FAILED
 
 
-def _report_all(seen: Sequence[tuple[object, object]], alert: Alert | None) -> None:
-    for code, message in seen:
-        report_ib_warning(code, message, alert=alert)
+#: Launches the report of one recorded 2172 text without waiting for it.
+Launch = Callable[[str], None]
 
 
-def _start_daemon(target: Callable[[], None]) -> None:
-    """Run ``target`` on a daemon thread and return at once. Nothing joins it, so
-    neither the caller nor the process exit waits on it."""
-    threading.Thread(target=target, name="ib-2172-report", daemon=True).start()
+def _launch_replay(text: str) -> None:
+    """Start ``python -m crucible_trader.ib_desupport --replay=<text>`` detached.
+
+    Its own session, no inherited descriptors and no pipes, so the caller never
+    waits on it, a caller that captures output never waits for its EOF, and it
+    outlives the caller. Nothing reaps it here: a short job exits first, and a
+    long one lets :mod:`subprocess` reap it on a later launch. Raises what
+    :class:`subprocess.Popen` raises; :func:`desupport_watch` catches it.
+    """
+    child = subprocess.Popen(  # noqa: S603 -- our own interpreter and module, no shell
+        [sys.executable, "-m", _MODULE, f"--replay={text}"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+    logger.info("IB warning 2172 report launched (pid %d): %s", child.pid, text[:200])
 
 
 @contextlib.contextmanager
-def desupport_watch(
-    client: object,
-    *,
-    alert: Alert | None = None,
-    spawn: Callable[[Callable[[], None]], None] = _start_daemon,
-) -> Generator[None]:
+def desupport_watch(client: object, *, launch: Launch | None = None) -> Generator[None]:
     """Report IB warning 2172 for what ``client`` emits inside the block.
 
     The ``errorEvent`` handler only records the warning and never raises. When
-    the block ends, whether it returned or raised, the recorded warnings go to
-    ``spawn`` (default: a daemon thread), fire-and-forget: the block's caller
-    never waits on the publish.
+    the block ends, whether it returned or raised, each recorded warning goes to
+    ``launch`` (default: a detached replay process, :func:`_launch_replay`),
+    fire-and-forget: the block's caller never waits on the publish.
     """
     seen: list[tuple[object, object]] = []
 
@@ -221,21 +246,22 @@ def desupport_watch(
     finally:
         if error_event is not None:
             error_event.disconnect(on_error)
-        if seen:
-            recorded = list(seen)
+        for _code, message in seen:
             try:
-                spawn(lambda: _report_all(recorded, alert))
+                (launch or _launch_replay)(str(message))
             except Exception as exc:  # noqa: BLE001 -- a connect never fails on this report
                 logger.warning(
-                    "IB warning 2172 report not started: %s: %s", type(exc).__name__, exc
+                    "IB warning 2172 report not launched: %s: %s", type(exc).__name__, exc
                 )
 
 
 def main(argv: Sequence[str] | None = None, *, alert: Alert | None = None) -> int:
     """``python -m crucible_trader.ib_desupport --replay "<2172 text>"``.
 
-    A controlled replay of one 2172 warning through the same report and alert
-    path a live session uses, for the run record, synchronously. Prints the
+    The one path that publishes a 2172 warning: a live connect launches it
+    detached (:func:`desupport_watch`), and an operator runs it by hand for the
+    run record. It applies the thresholds, severity and dedup key
+    (:func:`report_ib_warning`) and publishes synchronously. Prints the
     outcome as JSON. Exit 0 when the alert was delivered, held by the dedup
     window or a mute, or none was due; 1 when it was due and failed.
     """

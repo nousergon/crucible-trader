@@ -10,7 +10,6 @@ import datetime as dt
 import io
 import json
 import subprocess
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -370,11 +369,9 @@ def test_ib_warning_2172_on_the_notice_connect_is_reported_after_it(
 ) -> None:
     """alpha-engine-config-I16368: the market-notice session reads 2172 too."""
     import crucible_trader.ib_desupport as desupport
-    from crucible_trader.box.notify import Delivery
 
     handlers: list[Any] = []
     sent: list[str] = []
-    done = threading.Event()
 
     class _Event:
         def connect(self, handler: Any) -> None:
@@ -392,14 +389,8 @@ def test_ib_warning_2172_on_the_notice_connect_is_reported_after_it(
             assert sent == [], "never published inside the SDK callback"
             super().connect(host, port, **kwargs)
 
-    def alert(message: str, **_kwargs: Any) -> Delivery:
-        sent.append(message)
-        done.set()
-        return Delivery.DELIVERED
-
-    monkeypatch.setattr(desupport, "_default_alert", alert)
+    monkeypatch.setattr(desupport, "_launch_replay", sent.append)
     _with_sdk(monkeypatch, _WarnedIB(["DUPLACEHOLDER1"]))
     assert m.read_broker({}, 44, want_orders=False).account_kind == "paper"
-    assert done.wait(timeout=5), "reported on the publisher thread"
-    assert len(sent) == 1 and "2000-01-01" in sent[0]
+    assert sent == ["API will be desupported on 20000101"]
     assert handlers == []

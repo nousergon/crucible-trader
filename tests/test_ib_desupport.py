@@ -6,14 +6,16 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import os
 import runpy
+import subprocess
 import sys
-import threading
+import time
 
 import pytest
 
 import crucible_trader.ib_desupport as d
-from crucible_trader.box.notify import Delivery
+from crucible_trader.alert_delivery import Delivery
 
 TODAY = dt.date(2026, 11, 1)
 WHEN = dt.date(2026, 12, 15)
@@ -35,11 +37,6 @@ class Recorder:
     def __call__(self, message: str, **kwargs: object) -> Delivery:
         self.calls.append((message, kwargs))
         return self.then if len(self.calls) > self.failures else Delivery.FAILED
-
-
-def _inline(target) -> None:
-    """A synchronous ``spawn`` for tests that assert on what was reported."""
-    target()
 
 
 def _days_before(days: int) -> dt.date:
@@ -178,72 +175,60 @@ class _Client:
         self.errorEvent = _Event()
 
 
+class Launches:
+    """A ``launch`` that records the texts it was handed."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    def __call__(self, text: str) -> None:
+        self.texts.append(text)
+
+
 class TestWatch:
-    def test_records_in_the_callback_and_reports_after_the_block(self, monkeypatch) -> None:
-        client, sent = _Client(), Recorder()
-        monkeypatch.setattr(d, "report_ib_warning", _reporting_into(sent))
-        with d.desupport_watch(client, alert=sent, spawn=_inline):
+    def test_records_in_the_callback_and_launches_after_the_block(self) -> None:
+        client, launched = _Client(), Launches()
+        with d.desupport_watch(client, launch=launched):
             client.errorEvent.emit(-1, 2172, _text())
             client.errorEvent.emit(-1, 2172, _text())  # the same warning twice: one report
             client.errorEvent.emit(-1, 2104, "Market data farm connection is OK")
-            assert sent.calls == [], "nothing is published inside the SDK callback"
-        assert len(sent.calls) == 1
+            assert launched.texts == [], "nothing is launched inside the SDK callback"
+        assert launched.texts == [_text()]
         assert client.errorEvent.handlers == []
 
-    def test_reports_even_when_the_block_raises(self, monkeypatch) -> None:
-        client, sent = _Client(), Recorder()
-        monkeypatch.setattr(d, "report_ib_warning", _reporting_into(sent))
-        with pytest.raises(ConnectionError), d.desupport_watch(client, alert=sent, spawn=_inline):
+    def test_launches_even_when_the_block_raises(self) -> None:
+        client, launched = _Client(), Launches()
+        with pytest.raises(ConnectionError), d.desupport_watch(client, launch=launched):
             client.errorEvent.emit(-1, 2172, _text())
             raise ConnectionError("dropped")
-        assert len(sent.calls) == 1
+        assert launched.texts == [_text()]
 
     def test_a_client_without_an_error_event_is_a_no_op(self) -> None:
         with d.desupport_watch(object()):
             pass
 
-    def test_the_block_returns_while_the_publisher_is_blocked(self, monkeypatch) -> None:
-        """A degraded AWS must never stall a connect (the kill switch, the open's
-        order session) behind this informational alert."""
-        client, started, release, done = _Client(), *(threading.Event() for _ in range(3))
-        monkeypatch.setattr(d, "report_ib_warning", _reporting_into(Recorder()))
-
-        threads: list[threading.Thread] = []
-
-        def blocked(message: str, **_kwargs: object) -> Delivery:
-            threads.append(threading.current_thread())
-            started.set()
-            release.wait(timeout=10)
-            done.set()
-            return Delivery.DELIVERED
-
-        with d.desupport_watch(client, alert=blocked):
-            client.errorEvent.emit(-1, 2172, _text())
-        # The block has exited; the publish is still blocked on its own thread.
-        assert started.wait(timeout=5), "the publish started"
-        assert not done.is_set(), "the connect returned while the publish was blocked"
-        (thread,) = threads
-        assert thread is not threading.main_thread() and thread.name == "ib-2172-report"
-        assert thread.daemon, "a process exit never waits on the publish"
-        release.set()
-        thread.join(timeout=5)
-        assert done.is_set()
-
-    def test_nothing_recorded_starts_no_thread(self) -> None:
-        spawned: list[object] = []
-        with d.desupport_watch(_Client(), spawn=spawned.append):
+    def test_nothing_recorded_launches_nothing(self) -> None:
+        launched = Launches()
+        with d.desupport_watch(_Client(), launch=launched):
             pass
-        assert spawned == []
+        assert launched.texts == []
 
-    def test_a_spawn_that_fails_never_reaches_the_connect(self, caplog) -> None:
-        def broken(_target) -> None:
-            raise RuntimeError("can't start new thread")
+    def test_the_default_launch_is_the_detached_replay(self, monkeypatch) -> None:
+        launched, client = Launches(), _Client()
+        monkeypatch.setattr(d, "_launch_replay", launched)
+        with d.desupport_watch(client):
+            client.errorEvent.emit(-1, "2172", _text())
+        assert launched.texts == [_text()]
+
+    def test_a_launch_that_fails_never_reaches_the_connect(self, caplog) -> None:
+        def broken(_text: str) -> None:
+            raise OSError("fork failed")
 
         client = _Client()
         with caplog.at_level(logging.WARNING, logger=d.__name__):
-            with d.desupport_watch(client, spawn=broken):
+            with d.desupport_watch(client, launch=broken):
                 client.errorEvent.emit(-1, 2172, _text())
-        assert any("report not started: RuntimeError" in r.getMessage() for r in caplog.records)
+        assert any("report not launched: OSError" in r.getMessage() for r in caplog.records)
         assert client.errorEvent.handlers == []
 
     def test_the_error_callback_never_raises(self) -> None:
@@ -253,19 +238,86 @@ class TestWatch:
 
             __hash__ = object.__hash__
 
-        client, sent = _Client(), Recorder()
-        with d.desupport_watch(client, alert=sent, spawn=lambda _target: None):
+        client = _Client()
+        with d.desupport_watch(client, launch=Launches()):
             client.errorEvent.emit(-1, 2172, Unequal())
             client.errorEvent.emit(-1, 2172, Unequal())  # the membership test raises
 
 
-def _reporting_into(sent: Recorder):
-    real = d.report_ib_warning
+class TestLaunchReplay:
+    def test_the_child_is_the_replay_detached_with_no_shared_descriptors(
+        self, monkeypatch, caplog
+    ) -> None:
+        calls: list[tuple[list[str], dict[str, object]]] = []
 
-    def report(code, message, *, alert=None, today=None):
-        return real(code, message, today=TODAY, alert=alert)
+        class FakePopen:
+            pid = 4242
 
-    return report
+            def __init__(self, args: list[str], **kwargs: object) -> None:
+                calls.append((args, kwargs))
+
+        monkeypatch.setattr(d.subprocess, "Popen", FakePopen)
+        text = "-leading dash: " + _text()
+        with caplog.at_level(logging.INFO, logger=d.__name__):
+            d._launch_replay(text)  # pyright: ignore[reportPrivateUsage]
+        ((args, kwargs),) = calls
+        # `--replay=<text>`: a text that starts with a dash is still the value.
+        assert args == [sys.executable, "-m", "crucible_trader.ib_desupport", f"--replay={text}"]
+        assert kwargs == {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+            "start_new_session": True,
+        }
+        (record,) = caplog.records
+        assert record.levelno == logging.INFO and "launched (pid 4242)" in record.getMessage()
+
+    def test_the_connect_returns_while_the_child_is_still_running(self, monkeypatch) -> None:
+        """A degraded AWS must never stall a connect (the kill switch, the open's
+        order session) behind this informational alert: the real launch, with a
+        child that blocks, returns at once."""
+        real_popen = subprocess.Popen
+        children: list[subprocess.Popen[bytes]] = []
+
+        def blocking_child(_args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            child = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)  # type: ignore[call-overload]
+            children.append(child)
+            return child
+
+        monkeypatch.setattr(d.subprocess, "Popen", blocking_child)
+        client = _Client()
+        started = time.monotonic()
+        try:
+            with d.desupport_watch(client):
+                client.errorEvent.emit(-1, 2172, _text())
+            assert time.monotonic() - started < 10
+            (child,) = children
+            assert child.poll() is None, "the block returned while the child still runs"
+            assert os.getsid(child.pid) == child.pid, "the child leads its own session"
+        finally:
+            for child in children:
+                child.kill()
+                child.wait(timeout=10)
+
+    def test_the_replay_child_applies_the_thresholds(self) -> None:
+        """The command the launch runs, run for real: far out, nothing is due and
+        nothing is published."""
+        done = subprocess.run(  # noqa: S603 -- our own interpreter and module
+            [
+                sys.executable,
+                "-m",
+                "crucible_trader.ib_desupport",
+                f"--replay={_text(dt.date(2099, 1, 1))}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+        out = json.loads(done.stdout)
+        assert (out["due"], out["delivery"]) == (False, None)
 
 
 class TestReplay:

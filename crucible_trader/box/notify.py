@@ -25,19 +25,21 @@ through :func:`krepis.alerts.publish` with an explicit severity and source, for
 a condition that has a dedup key (IB warning 2172, alpha-engine-config-I16368).
 
 Nothing here raises on a failed send: each Telegram sender returns whether the
-message was delivered, :func:`send_ops_alert` returns a :class:`Delivery`, and
+message was delivered, :func:`send_ops_alert` returns a
+:class:`~crucible_trader.alert_delivery.Delivery`, and
 each logs why not.
 """
 
 from __future__ import annotations
 
-import enum
 import logging
 import os
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from krepis.telegram import send_message
+
+from crucible_trader.alert_delivery import Delivery
 
 logger = logging.getLogger(__name__)
 
@@ -230,18 +232,6 @@ def send_trading_notice(message: str, *, auto_fix: str, silent: bool = False) ->
             return True
     logger.error("Trading notice NOT delivered on any route (tried topics %s): %s", routes, label)
     return False
-
-
-class Delivery(enum.Enum):
-    """The outcome of one :func:`send_ops_alert` publish."""
-
-    #: A channel confirmed this publish.
-    DELIVERED = "delivered"
-    #: Not sent because the dedup window or an operator mute held it: an earlier
-    #: publish of the same key was delivered, or the operator silenced it.
-    HELD = "held"
-    #: Sent nowhere: every channel failed, or the publish raised. Retry it.
-    FAILED = "failed"
 
 
 def send_ops_alert(

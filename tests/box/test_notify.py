@@ -13,6 +13,7 @@ import re
 
 import pytest
 
+from crucible_trader.alert_delivery import Delivery
 from crucible_trader.box import notify
 
 Sent = list[tuple[str, dict[str, object]]]
@@ -266,7 +267,7 @@ def test_an_ops_alert_pages_only_at_error(
 ) -> None:
     calls = _publish(monkeypatch, _result(sns=True))
     delivery = notify.send_ops_alert("body", **{**OPS_ALERT, "severity": severity})  # type: ignore[arg-type]
-    assert delivery is notify.Delivery.DELIVERED
+    assert delivery is Delivery.DELIVERED
     (call,) = calls
     assert call["telegram"] is pages and call["sns"] is True
     assert call["destination"] == ("operator_chat" if pages else None)
@@ -277,9 +278,9 @@ def test_an_ops_alert_pages_only_at_error(
 @pytest.mark.parametrize(
     ("result", "delivery", "level"),
     [
-        ({"sns": False}, notify.Delivery.FAILED, logging.ERROR),
-        ({"dedup_skipped": True}, notify.Delivery.HELD, logging.INFO),
-        ({"muted": True}, notify.Delivery.HELD, logging.INFO),
+        ({"sns": False}, Delivery.FAILED, logging.ERROR),
+        ({"dedup_skipped": True}, Delivery.HELD, logging.INFO),
+        ({"muted": True}, Delivery.HELD, logging.INFO),
     ],
     ids=["no-channel", "dedup-held", "muted"],
 )
@@ -287,7 +288,7 @@ def test_an_ops_alert_not_confirmed_by_this_publish_is_held_or_failed(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     result: dict[str, object],
-    delivery: notify.Delivery,
+    delivery: Delivery,
     level: int,
 ) -> None:
     _publish(monkeypatch, _result(**result))
@@ -300,5 +301,5 @@ def test_an_ops_alert_publish_that_raises_is_not_delivered(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     _publish(monkeypatch, RuntimeError("sns down"))
-    assert notify.send_ops_alert("body", **OPS_ALERT) is notify.Delivery.FAILED  # type: ignore[arg-type]
+    assert notify.send_ops_alert("body", **OPS_ALERT) is Delivery.FAILED  # type: ignore[arg-type]
     assert "NOT published" in caplog.text and "RuntimeError" in caplog.text

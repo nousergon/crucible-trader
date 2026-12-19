@@ -46,8 +46,8 @@ neither re-derives them:
    never raises: any failure falls back to the uptime classification.
 6. **A build IB is about to retire is reported before the date.** IB warning
    2172 on any connect here is reported by :mod:`crucible_trader.ib_desupport`
-   after the connect returns, on a daemon thread the connect never waits on: a
-   WARNING log and an ops alert from 45 days out, paging from 14.
+   after the connect returns, in a detached process the connect never waits on:
+   a WARNING log and an ops alert from 45 days out, paging from 14.
 
 The SDK is `ib_async` (the maintained successor of `ib_insync`, which the v1
 executor used), declared as this package's `ib` extra and imported lazily so the
@@ -71,7 +71,7 @@ from pathlib import Path
 from typing import Any
 
 from crucible_trader.broker_statement import PAPER_ACCOUNT_PREFIX
-from crucible_trader.ib_desupport import UPGRADE_STEP, Alert, desupport_watch
+from crucible_trader.ib_desupport import UPGRADE_STEP, Launch, desupport_watch
 
 HOST_VAR = "CRUCIBLE_TRADER_IB_HOST"
 PORT_VAR = "CRUCIBLE_TRADER_IB_PORT"
@@ -384,7 +384,7 @@ def _attempt_session(
     *,
     readonly: bool,
     where: str,
-    desupport_alert: Alert | None = None,
+    desupport_launch: Launch | None = None,
 ) -> tuple[str | None, BaseException | None, list[str]]:
     """One SDK connect. Returns ``(None, None, accounts)`` for a session that
     manages an account, else ``(what, cause, [])`` naming why there is no
@@ -400,8 +400,8 @@ def _attempt_session(
     IB warning 2172 (the gateway build will be desupported) is recorded during
     the connect and reported once the connect has returned or raised
     (:func:`crucible_trader.ib_desupport.desupport_watch`), never inside the
-    SDK callback, through ``desupport_alert`` on a daemon thread this connect
-    does not wait on."""
+    SDK callback, through ``desupport_launch`` (default: a detached process this
+    connect does not wait on)."""
     seen: list[int] = []
 
     def on_error(_req_id: Any, code: Any, *_rest: Any) -> None:
@@ -412,7 +412,7 @@ def _attempt_session(
         error_event.connect(on_error)
     try:
         try:
-            with desupport_watch(client, alert=desupport_alert):
+            with desupport_watch(client, launch=desupport_launch):
                 client.connect(
                     address.host,
                     address.port,
@@ -466,7 +466,7 @@ def connect(
     uptime: Callable[[], float | None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
-    desupport_alert: Alert | None = None,
+    desupport_launch: Launch | None = None,
 ) -> Any:
     """A connected, authenticated, PAPER `IB` client. See the module docstring.
 
@@ -485,8 +485,8 @@ def connect(
     propagates unchanged.
 
     ``probe`` and ``uptime`` default to :func:`port_listening` and
-    :func:`read_uptime_s`, resolved at call time. ``desupport_alert`` sends the
-    IB warning 2172 alert (default: the box's ops-alert sender).
+    :func:`read_uptime_s`, resolved at call time. ``desupport_launch`` starts the
+    IB warning 2172 report (default: a detached replay process).
     """
     probe = port_listening if probe is None else probe
     uptime = read_uptime_s if uptime is None else uptime
@@ -504,7 +504,7 @@ def connect(
         attempts += 1
         client = sdk.IB()
         what, cause, accounts = _attempt_session(
-            client, address, readonly=readonly, where=where, desupport_alert=desupport_alert
+            client, address, readonly=readonly, where=where, desupport_launch=desupport_launch
         )
         if what is None:
             break

@@ -5,15 +5,14 @@ from __future__ import annotations
 import dataclasses
 import os
 import socket
+import subprocess
 import sys
-import threading
 from pathlib import Path
 
 import pytest
 from conftest import LONG_UPTIME_S
 from ib_fakes import FakeIB, FakeSdk
 
-from crucible_trader.box.notify import Delivery
 from crucible_trader.broker_session import (
     BOOT_GRACE_S,
     CONNECT_TIMEOUT_S,
@@ -748,21 +747,21 @@ class DesupportIB(FakeIB):
 
 
 class TestDesupportWarning:
-    def _alert(self, ib: DesupportIB, sent: list[tuple[str, dict]], done: threading.Event):
-        def alert(message: str, **kwargs) -> Delivery:
-            # Reported after the SDK connect returned, never inside its callback.
+    def _launch(self, ib: DesupportIB, texts: list[str]):
+        def launch(text: str) -> None:
+            # Launched after the SDK connect returned, never inside its callback.
             assert ib.events == ["connect returned"]
-            sent.append((message, kwargs))
-            done.set()
-            return Delivery.DELIVERED
+            texts.append(text)
 
-        return alert
+        return launch
 
-    def test_the_trader_session_reports_2172_after_the_connect(self, monkeypatch) -> None:
+    def test_the_trader_session_launches_the_2172_report_after_the_connect(
+        self, monkeypatch
+    ) -> None:
         import crucible_trader.ib_desupport as desupport
 
-        ib, sent, done = DesupportIB(), [], threading.Event()
-        monkeypatch.setattr(desupport, "_default_alert", self._alert(ib, sent, done))
+        ib, texts = DesupportIB(), []
+        monkeypatch.setattr(desupport, "_launch_replay", self._launch(ib, texts))
         clock = FakeMonotonic()
         client = connect(
             ADDRESS,
@@ -774,12 +773,10 @@ class TestDesupportWarning:
             monotonic=clock,
         )
         assert client is ib and ib.errorEvent.handlers == []
-        assert done.wait(timeout=5), "reported on the publisher thread"
-        ((message, kwargs),) = sent
-        assert "20261215" in message and kwargs["source"] == "ibgateway_desupport"
+        assert texts == [WARNING_2172]
 
-    def test_an_explicit_sender_gets_the_report_even_when_the_connect_fails(self) -> None:
-        ib, sent, done = DesupportIB(drops=True), [], threading.Event()
+    def test_an_explicit_launch_gets_the_report_even_when_the_connect_fails(self) -> None:
+        ib, texts = DesupportIB(drops=True), []
         clock = FakeMonotonic()
         with pytest.raises(BrokerSessionUnavailableError):
             connect(
@@ -790,7 +787,19 @@ class TestDesupportWarning:
                 uptime=Uptime(LONG_UPTIME_S),
                 sleep=clock.sleep,
                 monotonic=clock,
-                desupport_alert=self._alert(ib, sent, done),
+                desupport_launch=self._launch(ib, texts),
             )
-        assert done.wait(timeout=5), "reported on the publisher thread"
-        assert len(sent) == 1 and ib.errorEvent.handlers == []
+        assert texts == [WARNING_2172] and ib.errorEvent.handlers == []
+
+    def test_the_order_path_does_not_import_krepis_or_the_box_senders(self) -> None:
+        """The broker session (the order router, the kill switch) loads no alert
+        sender until a 2172 report is due, and then only in the replay child."""
+        code = (
+            "import sys, crucible_trader.broker_session; "
+            "print(sorted(m for m in sys.modules "
+            "if m.split('.')[0] == 'krepis' or m == 'crucible_trader.box.notify'))"
+        )
+        done = subprocess.run(  # noqa: S603 -- our own interpreter
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=True
+        )
+        assert done.stdout.strip() == "[]"

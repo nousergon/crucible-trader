@@ -382,7 +382,7 @@ def read_broker(env: Mapping[str, str], client_id: int, *, want_orders: bool) ->
         ib = load_sdk().IB()
         # readonly=True: the session can read but never place or cancel an order.
         # IB warning 2172 is reported after the connect, never in the callback,
-        # on a daemon thread the connect does not wait on.
+        # in a detached process the connect does not wait on.
         with desupport_watch(ib):
             ib.connect(host, port, clientId=client_id, timeout=15, readonly=True)
     except Exception as exc:  # noqa: BLE001 -- reported as a failed line, never raised
