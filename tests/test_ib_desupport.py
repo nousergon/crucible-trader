@@ -245,8 +245,12 @@ class TestWatch:
 
 
 class TestLaunchReplay:
+    @pytest.fixture(autouse=True)
+    def _state_home(self, monkeypatch, tmp_path) -> None:
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+
     def test_the_child_is_the_replay_detached_with_no_shared_descriptors(
-        self, monkeypatch, caplog
+        self, monkeypatch, caplog, tmp_path
     ) -> None:
         calls: list[tuple[list[str], dict[str, object]]] = []
 
@@ -263,15 +267,102 @@ class TestLaunchReplay:
         ((args, kwargs),) = calls
         # `--replay=<text>`: a text that starts with a dash is still the value.
         assert args == [sys.executable, "-m", "crucible_trader.ib_desupport", f"--replay={text}"]
+        log = kwargs.pop("stdout")
+        assert kwargs.pop("stderr") is log, "outcome and log lines share the replay log"
+        assert getattr(log, "name", None) == str(
+            tmp_path / "crucible-v2" / "ib-desupport" / "replay.log"
+        )
+        assert getattr(log, "mode", None) == "ab" and getattr(log, "closed", False)
         assert kwargs == {
             "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
             "close_fds": True,
             "start_new_session": True,
         }
         (record,) = caplog.records
         assert record.levelno == logging.INFO and "launched (pid 4242)" in record.getMessage()
+
+    def test_the_replay_log_defaults_under_the_home_state_tree(self, monkeypatch) -> None:
+        monkeypatch.delenv("XDG_STATE_HOME")
+        expected = d.Path.home() / ".local/state/crucible-v2/ib-desupport/replay.log"
+        assert d.replay_log_path() == expected
+
+    def test_a_replay_log_that_cannot_be_opened_falls_back_to_devnull(
+        self, monkeypatch, caplog, tmp_path
+    ) -> None:
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("")
+        monkeypatch.setenv("XDG_STATE_HOME", str(blocker))
+        calls: list[dict[str, object]] = []
+
+        class FakePopen:
+            pid = 7
+
+            def __init__(self, _args: list[str], **kwargs: object) -> None:
+                calls.append(kwargs)
+
+        monkeypatch.setattr(d.subprocess, "Popen", FakePopen)
+        with caplog.at_level(logging.INFO, logger=d.__name__):
+            d._launch_replay(_text())  # pyright: ignore[reportPrivateUsage]
+        ((kwargs),) = calls
+        assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        warning, launched = caplog.records
+        assert (
+            warning.levelno == logging.WARNING and "replay log not opened" in warning.getMessage()
+        )
+        assert "launched (pid 7)" in launched.getMessage()
+
+    def test_a_popen_failure_still_closes_the_replay_log(self, monkeypatch) -> None:
+        opened: list[object] = []
+        real_open = d._open_replay_log  # pyright: ignore[reportPrivateUsage]
+
+        def tracking_open():
+            log = real_open()
+            opened.append(log)
+            return log
+
+        def broken(*_args: object, **_kwargs: object) -> None:
+            raise OSError("fork failed")
+
+        monkeypatch.setattr(d, "_open_replay_log", tracking_open)
+        monkeypatch.setattr(d.subprocess, "Popen", broken)
+        with pytest.raises(OSError, match="fork failed"):
+            d._launch_replay(_text())  # pyright: ignore[reportPrivateUsage]
+        (log,) = opened
+        assert getattr(log, "closed", False)
+
+    def test_a_replay_log_past_its_limit_is_rotated_to_one_generation(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        monkeypatch.setattr(d, "REPLAY_LOG_MAX_BYTES", 10)
+        path = d.replay_log_path()
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"x" * 11)
+        (path.parent / "replay.log.1").write_bytes(b"older")
+        log = d._open_replay_log()  # pyright: ignore[reportPrivateUsage]
+        assert log is not None
+        log.close()
+        assert (path.parent / "replay.log.1").read_bytes() == b"x" * 11
+        assert path.read_bytes() == b""
+
+    def test_the_childs_outcome_lands_in_the_replay_log(self) -> None:
+        """The real launch and the real child: its JSON outcome and its log lines
+        are on record, not discarded."""
+        d._launch_replay(_text(dt.date(2099, 1, 1)))  # pyright: ignore[reportPrivateUsage]
+        path = d.replay_log_path()
+        deadline = time.monotonic() + 60
+        outcome: dict[str, object] | None = None
+        while outcome is None and time.monotonic() < deadline:
+            for line in path.read_text().splitlines() if path.exists() else []:
+                if line.startswith("{"):
+                    outcome = json.loads(line)
+            time.sleep(0.1)
+        assert outcome is not None, path.read_text() if path.exists() else "no replay log"
+        assert (outcome["due"], outcome["delivery"], outcome["desupport_date"]) == (
+            False,
+            None,
+            "2099-01-01",
+        )
+        assert "INFO crucible_trader.ib_desupport:" in path.read_text(), "log lines are kept"
 
     def test_the_connect_returns_while_the_child_is_still_running(self, monkeypatch) -> None:
         """A degraded AWS must never stall a connect (the kill switch, the open's
@@ -325,6 +416,7 @@ class TestReplay:
         sent = Recorder()
         assert d.main(["--replay", _text(), "--today", "2026-11-01"], alert=sent) == 0
         out = json.loads(capsys.readouterr().out)
+        assert dt.datetime.fromisoformat(out.pop("at")).tzinfo is not None
         assert out == {
             "delivery": "delivered",
             "desupport_date": "2026-12-15",

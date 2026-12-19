@@ -40,6 +40,14 @@ child applies the same thresholds, severity and dedup key
 * the child is in its own session with no inherited descriptors, so it outlives
   a short job (the kill switch, the market notice) that exits first.
 
+The child's stdout (its JSON outcome) and stderr (its log lines, krepis's
+included) are appended to :func:`replay_log_path`, under the box's
+``crucible-v2`` state tree, so a child that fails every time (a denied
+permission, a bad environment, an import error) leaves a record. The parent
+opens the file and hands it to the child, with no pipe; the file is rotated to
+one ``.1`` generation past :data:`REPLAY_LOG_MAX_BYTES`. If the file cannot be
+opened, the parent logs a WARNING and the child writes to ``/dev/null``.
+
 The parent logs one INFO line per launch. A failed launch is logged and never
 reaches the connect; the next connect sees the warning again and retries.
 :func:`report_ib_warning` never raises. This module imports neither krepis nor
@@ -53,15 +61,21 @@ import contextlib
 import datetime as dt
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
 from collections.abc import Callable, Generator, Sequence
-from typing import Protocol
+from pathlib import Path
+from typing import IO, Protocol
 
 from crucible_trader.alert_delivery import Delivery
 
-logger = logging.getLogger(__name__)
+#: This module's import name, which the replay child runs (``__name__`` is
+#: ``__main__`` inside that child), and its logger's name in both processes.
+_MODULE = "crucible_trader.ib_desupport"
+
+logger = logging.getLogger(_MODULE)
 
 #: IB's "this gateway build will be desupported on YYYYMMDD".
 IB_WARNING_DESUPPORT = 2172
@@ -83,9 +97,9 @@ UPGRADE_STEP = (
     "(crucible-executor DOCS.md section 5)"
 )
 
-#: This module's import name, which the replay child runs (``__name__`` is
-#: ``__main__`` inside that child).
-_MODULE = "crucible_trader.ib_desupport"
+#: Past this size the replay log is rotated to one ``.1`` generation before the
+#: next launch, so the two files together stay near twice this.
+REPLAY_LOG_MAX_BYTES = 1024 * 1024
 
 _DESUPPORT_DATE = re.compile(r"desupported\s+on\s+(\d{8})", re.IGNORECASE)
 
@@ -200,23 +214,59 @@ def report_ib_warning(
 Launch = Callable[[str], None]
 
 
+def replay_log_path() -> Path:
+    """Where the replay child's outcome and log lines go:
+    ``$XDG_STATE_HOME/crucible-v2/ib-desupport/replay.log``, with
+    ``XDG_STATE_HOME`` defaulting to ``~/.local/state``, the state tree the box's
+    other alert modules keep their files in."""
+    base = os.environ.get("XDG_STATE_HOME", "").strip()
+    root = Path(base) if base else Path.home() / ".local" / "state"
+    return root / "crucible-v2" / "ib-desupport" / "replay.log"
+
+
+def _open_replay_log() -> IO[bytes] | None:
+    """The replay log opened for append, rotated first when it is too big, or
+    None (after a WARNING) when it cannot be opened."""
+    try:
+        path = replay_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > REPLAY_LOG_MAX_BYTES:
+            path.replace(path.with_name(path.name + ".1"))
+        return path.open("ab")
+    except Exception as exc:  # noqa: BLE001 -- a connect never fails on this record
+        logger.warning(
+            "IB warning 2172 replay log not opened, child output discarded: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return None
+
+
 def _launch_replay(text: str) -> None:
     """Start ``python -m crucible_trader.ib_desupport --replay=<text>`` detached.
 
     Its own session, no inherited descriptors and no pipes, so the caller never
     waits on it, a caller that captures output never waits for its EOF, and it
-    outlives the caller. Nothing reaps it here: a short job exits first, and a
-    long one lets :mod:`subprocess` reap it on a later launch. Raises what
+    outlives the caller. Its stdout and stderr are appended to
+    :func:`replay_log_path` (``/dev/null`` if that cannot be opened). Nothing
+    reaps it here: a short job exits first, and a long one lets
+    :mod:`subprocess` reap it on a later launch. Raises what
     :class:`subprocess.Popen` raises; :func:`desupport_watch` catches it.
     """
-    child = subprocess.Popen(  # noqa: S603 -- our own interpreter and module, no shell
-        [sys.executable, "-m", _MODULE, f"--replay={text}"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        start_new_session=True,
-    )
+    log = _open_replay_log()
+    try:
+        out: IO[bytes] | int = subprocess.DEVNULL if log is None else log
+        child = subprocess.Popen(  # noqa: S603 -- our own interpreter and module, no shell
+            [sys.executable, "-m", _MODULE, f"--replay={text}"],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+            close_fds=True,
+            start_new_session=True,
+        )
+    finally:
+        if log is not None:
+            log.close()  # the child holds its own copy of the descriptor
     logger.info("IB warning 2172 report launched (pid %d): %s", child.pid, text[:200])
 
 
@@ -275,6 +325,7 @@ def main(argv: Sequence[str] | None = None, *, alert: Alert | None = None) -> in
     due = when is not None and (when - today).days <= DESUPPORT_ALERT_DAYS
     delivery = report_ib_warning(IB_WARNING_DESUPPORT, text, today=today, alert=alert)
     outcome = {
+        "at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         "desupport_date": None if when is None else when.isoformat(),
         "today": today.isoformat(),
         "due": due,
@@ -285,5 +336,7 @@ def main(argv: Sequence[str] | None = None, *, alert: Alert | None = None) -> in
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
     raise SystemExit(main())
