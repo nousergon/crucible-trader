@@ -2,7 +2,7 @@
 read-only view that cannot place an order.
 
 `alpha-engine-config-I10649` (the trader smoke) and `-I10650` (the kill switch
-and its drill) both open a broker session. Five properties live here so
+and its drill) both open a broker session. Six properties live here so
 neither re-derives them:
 
 1. **"The broker session has expired" is a different failure from "the trader is
@@ -44,6 +44,10 @@ neither re-derives them:
    (:func:`retired_build_in_ibc_log`); when it shows that dialog the reason
    carries :data:`RETIRED_BUILD_STEP` instead of the re-login step. The read
    never raises: any failure falls back to the uptime classification.
+6. **A build IB is about to retire is reported before the date.** IB warning
+   2172 on any connect here is reported by :mod:`crucible_trader.ib_desupport`
+   after the connect returns, in a detached process the connect never waits on:
+   a WARNING log and an ops alert from 45 days out, paging from 14.
 
 The SDK is `ib_async` (the maintained successor of `ib_insync`, which the v1
 executor used), declared as this package's `ib` extra and imported lazily so the
@@ -67,6 +71,7 @@ from pathlib import Path
 from typing import Any
 
 from crucible_trader.broker_statement import PAPER_ACCOUNT_PREFIX
+from crucible_trader.ib_desupport import UPGRADE_STEP, Launch, desupport_watch
 
 HOST_VAR = "CRUCIBLE_TRADER_IB_HOST"
 PORT_VAR = "CRUCIBLE_TRADER_IB_PORT"
@@ -146,11 +151,11 @@ RETIRED_BUILD_TEXT = "is no longer supported"
 #: Read at most this many bytes from the end of the newest IBC log.
 IBC_LOG_TAIL_BYTES = 512 * 1024
 
-#: The human step when IBC logged a retired build. The script lives in
-#: crucible-executor, which owns the gateway install on the trader box.
+#: The human step when IBC logged a retired build. crucible-executor owns the
+#: gateway install on the trader box; :data:`UPGRADE_STEP` is the one home of
+#: how to replace the build.
 RETIRED_BUILD_STEP = (
-    "HUMAN ACTION: IB retired this gateway build: run infrastructure/upgrade-ibgateway.sh "
-    "(crucible-executor) on the trader box, then re-run this job."
+    f"HUMAN ACTION: IB retired this gateway build: {UPGRADE_STEP}, then re-run this job."
 )
 
 
@@ -374,7 +379,12 @@ def _inside_grace(address: GatewayAddress, uptime_s: float | None) -> bool:
 
 
 def _attempt_session(
-    client: Any, address: GatewayAddress, *, readonly: bool, where: str
+    client: Any,
+    address: GatewayAddress,
+    *,
+    readonly: bool,
+    where: str,
+    desupport_launch: Launch | None = None,
 ) -> tuple[str | None, BaseException | None, list[str]]:
     """One SDK connect. Returns ``(None, None, accounts)`` for a session that
     manages an account, else ``(what, cause, [])`` naming why there is no
@@ -385,7 +395,13 @@ def _attempt_session(
     while connecting", which is how a gateway still at its paper-trading
     disclaimer drops the API session) or a timeout; a connect during which the
     gateway reported IB error :data:`IB_ERROR_PAPER_DISCLAIMER`; and an
-    account-less session. Any other exception propagates as a defect."""
+    account-less session. Any other exception propagates as a defect.
+
+    IB warning 2172 (the gateway build will be desupported) is recorded during
+    the connect and reported once the connect has returned or raised
+    (:func:`crucible_trader.ib_desupport.desupport_watch`), never inside the
+    SDK callback, through ``desupport_launch`` (default: a detached process this
+    connect does not wait on)."""
     seen: list[int] = []
 
     def on_error(_req_id: Any, code: Any, *_rest: Any) -> None:
@@ -396,13 +412,14 @@ def _attempt_session(
         error_event.connect(on_error)
     try:
         try:
-            client.connect(
-                address.host,
-                address.port,
-                clientId=address.client_id,
-                timeout=CONNECT_TIMEOUT_S,
-                readonly=readonly,
-            )
+            with desupport_watch(client, launch=desupport_launch):
+                client.connect(
+                    address.host,
+                    address.port,
+                    clientId=address.client_id,
+                    timeout=CONNECT_TIMEOUT_S,
+                    readonly=readonly,
+                )
         except (ConnectionError, TimeoutError) as exc:
             failed = f"{type(exc).__name__}: {exc}"
             if IB_ERROR_PAPER_DISCLAIMER in seen:
@@ -449,6 +466,7 @@ def connect(
     uptime: Callable[[], float | None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
+    desupport_launch: Launch | None = None,
 ) -> Any:
     """A connected, authenticated, PAPER `IB` client. See the module docstring.
 
@@ -467,7 +485,8 @@ def connect(
     propagates unchanged.
 
     ``probe`` and ``uptime`` default to :func:`port_listening` and
-    :func:`read_uptime_s`, resolved at call time.
+    :func:`read_uptime_s`, resolved at call time. ``desupport_launch`` starts the
+    IB warning 2172 report (default: a detached replay process).
     """
     probe = port_listening if probe is None else probe
     uptime = read_uptime_s if uptime is None else uptime
@@ -484,7 +503,9 @@ def connect(
     while True:
         attempts += 1
         client = sdk.IB()
-        what, cause, accounts = _attempt_session(client, address, readonly=readonly, where=where)
+        what, cause, accounts = _attempt_session(
+            client, address, readonly=readonly, where=where, desupport_launch=desupport_launch
+        )
         if what is None:
             break
         uptime_s = uptime()
