@@ -1,4 +1,5 @@
-"""Telegram senders for the v2 box: the three the alert modules use.
+"""Senders for the v2 box: the three Telegram senders the alert modules use, and
+the ops-alert sender (:func:`send_ops_alert`).
 
 A port of ``send_trade_alert``, ``send_daemon_status`` and ``send_trading_notice``
 from the v1 executor's notifier (alpha-engine-config-I14129, part of
@@ -18,6 +19,10 @@ directly, to the topic flow-doctor would have chosen for its severity (trades:
 an executor message that flow-doctor's cap held back: ``essential=True`` status
 messages walk the re-route order (own topic, ops-health, the bare chat) and a
 non-essential one is a single attempt.
+
+:func:`send_ops_alert` is not a v1 port. It publishes an operator alert
+through :func:`krepis.alerts.publish` with an explicit severity and source, for
+a condition that has a dedup key (IB warning 2172, alpha-engine-config-I16368).
 
 Nothing here raises on a failed send: each function returns whether the message
 was delivered, and logs why not.
@@ -223,3 +228,51 @@ def send_trading_notice(message: str, *, auto_fix: str, silent: bool = False) ->
             return True
     logger.error("Trading notice NOT delivered on any route (tried topics %s): %s", routes, label)
     return False
+
+
+def send_ops_alert(
+    message: str,
+    *,
+    severity: str,
+    source: str,
+    dedup_key: str,
+    dedup_window_min: int,
+) -> bool:
+    """Publish an operator alert through :func:`krepis.alerts.publish`.
+
+    ``error`` and ``critical`` page the operator chat and go to SNS. Any other
+    severity goes to SNS and the alert intake only: it is a record, not a page.
+
+    True only when a channel confirmed THIS publish. A publish held by the
+    dedup window or by an operator mute returns False, as does one that
+    reached no channel; krepis records the dedup marker only after a confirmed
+    delivery, so the caller's next attempt retries an undelivered alert.
+    """
+    from krepis import alerts
+
+    page = severity.lower() in alerts.SEVERITY_PHONE_PUSH
+    try:
+        # krepis types `episode_attributes` as a bare `dict`; this call does not pass it.
+        result = alerts.publish(  # pyright: ignore[reportUnknownMemberType]
+            message,
+            severity=severity,
+            source=source,
+            sns=True,
+            telegram=page,
+            destination=alerts.DESTINATION_OPERATOR_CHAT if page else None,
+            dedup_key=dedup_key,
+            dedup_window_min=dedup_window_min,
+            # The caller retries; a total failure is returned and logged, not raised.
+            raise_on_total_failure=False,
+        )
+    except Exception as exc:  # noqa: BLE001 -- a sender never raises (module docstring)
+        logger.error("Ops alert NOT published (%s): %s: %s", source, type(exc).__name__, exc)
+        return False
+    if result.dedup_skipped or result.muted:
+        logger.info("Ops alert held (%s, key=%s): already delivered or muted", source, dedup_key)
+        return False
+    if not result.any_ok:
+        logger.error("Ops alert NOT delivered on any channel (%s, key=%s)", source, dedup_key)
+        return False
+    logger.info("Ops alert delivered (%s, key=%s)", source, dedup_key)
+    return True

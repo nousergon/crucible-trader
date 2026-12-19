@@ -362,3 +362,39 @@ def test_a_held_session_is_named_on_the_trades_line() -> None:
     check = m._trades_check(_close_facts(run=held))  # pyright: ignore[reportPrivateUsage]
     assert check.mark == "fail"
     assert check.text == "Trades executed today: none — the session held (inputs not published)"
+
+
+def test_ib_warning_2172_on_the_notice_connect_is_reported_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """alpha-engine-config-I16368: the market-notice session reads 2172 too."""
+    import crucible_trader.ib_desupport as desupport
+
+    handlers: list[Any] = []
+    sent: list[str] = []
+
+    class _Event:
+        def connect(self, handler: Any) -> None:
+            handlers.append(handler)
+
+        def disconnect(self, handler: Any) -> None:
+            handlers.remove(handler)
+
+    class _WarnedIB(_FakeIB):
+        errorEvent = _Event()  # noqa: N815 - SDK spelling
+
+        def connect(self, host: str, port: int, **kwargs: Any) -> None:
+            for handler in list(handlers):
+                handler(-1, 2172, "API will be desupported on 20000101")
+            assert sent == [], "never published inside the SDK callback"
+            super().connect(host, port, **kwargs)
+
+    def alert(message: str, **_kwargs: Any) -> bool:
+        sent.append(message)
+        return True
+
+    monkeypatch.setattr(desupport, "_default_alert", alert)
+    _with_sdk(monkeypatch, _WarnedIB(["DUPLACEHOLDER1"]))
+    assert m.read_broker({}, 44, want_orders=False).account_kind == "paper"
+    assert len(sent) == 1 and "2000-01-01" in sent[0]
+    assert handlers == []

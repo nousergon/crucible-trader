@@ -37,6 +37,7 @@ from crucible_trader.broker_session import (
     retired_build_in_ibc_log,
     wait_for_port,
 )
+from crucible_trader.ib_desupport import IB_WARNING_DESUPPORT, UPGRADE_STEP
 
 ADDRESS = GatewayAddress("127.0.0.1", 4002, 7)
 ENV = {
@@ -335,7 +336,7 @@ class TestRetiredBuild:
         message = _closed_port_error(tmp_path, uptime_s=LONG_UPTIME_S)
         assert message.startswith(SESSION_UNAVAILABLE_PREFIX)
         assert RETIRED_BUILD_STEP in message
-        assert "upgrade-ibgateway.sh" in message and "re-authenticate" not in message
+        assert UPGRADE_STEP in message and "re-authenticate" not in message
 
     def test_a_retired_build_on_a_fresh_box_is_not_read_as_a_boot_race(self, tmp_path) -> None:
         _ibc_log(tmp_path, "ibc.txt", RETIRED_DIALOG, 2_000.0)
@@ -720,3 +721,71 @@ class TestLoginStillCompleting:
         client, clock, _ = _connect_timed(ib, uptime_s=FRESH_UPTIME_S)
         assert client is ib
         assert (ib.attempts, ib.disconnected, clock.sleeps) == (1, 0, [])
+
+
+# --- IB warning 2172 on the trader's own session (alpha-engine-config-I16368) ---
+
+WARNING_2172 = "API version will be desupported on 20261215. Please upgrade."
+
+
+class DesupportIB(FakeIB):
+    """A gateway that emits IB warning 2172 during the connect handshake."""
+
+    def __init__(self, *, drops: bool = False) -> None:
+        super().__init__()
+        self.errorEvent = _Event()
+        self.drops = drops
+        self.events: list[str] = []
+
+    def connect(self, host, port, clientId, timeout, readonly):  # noqa: N803 - SDK spelling
+        self.errorEvent.emit(-1, IB_WARNING_DESUPPORT, WARNING_2172)
+        self.events.append("connect returned")
+        if self.drops:
+            raise ConnectionError(SOCKET_BROKEN)
+        super().connect(host, port, clientId, timeout, readonly)
+
+
+class TestDesupportWarning:
+    def _alert(self, ib: DesupportIB, sent: list[tuple[str, dict]]):
+        def alert(message: str, **kwargs) -> bool:
+            # Reported after the SDK connect returned, never inside its callback.
+            assert ib.events == ["connect returned"]
+            sent.append((message, kwargs))
+            return True
+
+        return alert
+
+    def test_the_trader_session_reports_2172_after_the_connect(self, monkeypatch) -> None:
+        import crucible_trader.ib_desupport as desupport
+
+        ib, sent = DesupportIB(), []
+        monkeypatch.setattr(desupport, "_default_alert", self._alert(ib, sent))
+        clock = FakeMonotonic()
+        client = connect(
+            ADDRESS,
+            readonly=True,
+            sdk_loader=FakeSdk(ib),
+            probe=Port(0),
+            uptime=Uptime(LONG_UPTIME_S),
+            sleep=clock.sleep,
+            monotonic=clock,
+        )
+        assert client is ib and ib.errorEvent.handlers == []
+        ((message, kwargs),) = sent
+        assert "20261215" in message and kwargs["source"] == "ibgateway_desupport"
+
+    def test_an_explicit_sender_gets_the_report_even_when_the_connect_fails(self) -> None:
+        ib, sent = DesupportIB(drops=True), []
+        clock = FakeMonotonic()
+        with pytest.raises(BrokerSessionUnavailableError):
+            connect(
+                ADDRESS,
+                readonly=True,
+                sdk_loader=FakeSdk(ib),
+                probe=Port(0),
+                uptime=Uptime(LONG_UPTIME_S),
+                sleep=clock.sleep,
+                monotonic=clock,
+                desupport_alert=self._alert(ib, sent),
+            )
+        assert len(sent) == 1 and ib.errorEvent.handlers == []

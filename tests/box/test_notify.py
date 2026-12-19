@@ -230,3 +230,66 @@ def test_no_flow_doctor_import_and_no_new_secret_names() -> None:
         "FLOW_DOCTOR_TELEGRAM_THREAD_TRADES",
     }
     assert not re.search(r"^\s*(from|import)\s+(boto3|flow_doctor|nousergon_lib)", text, re.M)
+
+
+# --- send_ops_alert (alpha-engine-config-I16368) --------------------------------
+
+
+def _publish(monkeypatch: pytest.MonkeyPatch, result: object) -> list[dict[str, object]]:
+    from krepis import alerts
+
+    calls: list[dict[str, object]] = []
+
+    def fake(message: str, **kwargs: object) -> object:
+        calls.append({"message": message, **kwargs})
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(alerts, "publish", fake)
+    return calls
+
+
+def _result(**kwargs: object) -> object:
+    from krepis.alerts import ChannelResult, PublishResult
+
+    sns = kwargs.pop("sns", False)
+    return PublishResult(sns=ChannelResult(ok=bool(sns), detail="t"), **kwargs)  # type: ignore[arg-type]
+
+
+OPS_ALERT = {"severity": "error", "source": "s", "dedup_key": "k", "dedup_window_min": 1440}
+
+
+@pytest.mark.parametrize(("severity", "pages"), [("error", True), ("warning", False)])
+def test_an_ops_alert_pages_only_at_error(
+    monkeypatch: pytest.MonkeyPatch, severity: str, pages: bool
+) -> None:
+    calls = _publish(monkeypatch, _result(sns=True))
+    assert notify.send_ops_alert("body", **{**OPS_ALERT, "severity": severity})  # type: ignore[arg-type]
+    (call,) = calls
+    assert call["telegram"] is pages and call["sns"] is True
+    assert call["destination"] == ("operator_chat" if pages else None)
+    assert (call["severity"], call["source"], call["dedup_key"]) == (severity, "s", "k")
+    assert call["dedup_window_min"] == 1440 and call["raise_on_total_failure"] is False
+
+
+@pytest.mark.parametrize(
+    "result",
+    [{"sns": False}, {"dedup_skipped": True}, {"muted": True}],
+    ids=["no-channel", "dedup-held", "muted"],
+)
+def test_an_ops_alert_not_confirmed_by_this_publish_is_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, result: dict[str, object]
+) -> None:
+    _publish(monkeypatch, _result(**result))
+    with caplog.at_level(logging.INFO, logger=notify.__name__):
+        assert not notify.send_ops_alert("body", **OPS_ALERT)  # type: ignore[arg-type]
+    assert caplog.records
+
+
+def test_an_ops_alert_publish_that_raises_is_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _publish(monkeypatch, RuntimeError("sns down"))
+    assert not notify.send_ops_alert("body", **OPS_ALERT)  # type: ignore[arg-type]
+    assert "NOT published" in caplog.text and "RuntimeError" in caplog.text

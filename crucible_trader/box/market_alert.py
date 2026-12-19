@@ -102,6 +102,7 @@ from crucible_trader.box.trade_alert import (
     split_fills,
 )
 from crucible_trader.broker_session import load_sdk
+from crucible_trader.ib_desupport import desupport_watch
 from crucible_trader.order_book import order_book_session_date
 
 logger = logging.getLogger(__name__)
@@ -380,7 +381,9 @@ def read_broker(env: Mapping[str, str], client_id: int, *, want_orders: bool) ->
     try:
         ib = load_sdk().IB()
         # readonly=True: the session can read but never place or cancel an order.
-        ib.connect(host, port, clientId=client_id, timeout=15, readonly=True)
+        # IB warning 2172 is reported after the connect, never in the callback.
+        with desupport_watch(ib):
+            ib.connect(host, port, clientId=client_id, timeout=15, readonly=True)
     except Exception as exc:  # noqa: BLE001 -- reported as a failed line, never raised
         return Broker(error=f"{type(exc).__name__}: {str(exc)[:120]}")
     try:
