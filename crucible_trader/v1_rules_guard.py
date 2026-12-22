@@ -116,6 +116,10 @@ class Implementation:
 
 #: The v1 rules this wheel implements. Keyed by the record's ``rule`` id.
 IMPLEMENTED_RULES: Mapping[str, Implementation] = {
+    "stance_caps": Implementation(
+        location="crucible:crucible/stance.py:read_stances",
+        test="crucible:tests/test_stance.py::test_value_is_capped_at_seven_tenths_of_max_and_momentum_at_max",
+    ),
     "hold_book_safeguard": Implementation(
         location="crucible-trader:crucible_trader/hold_book.py:enforce_hold_book",
         test="crucible-trader:tests/test_hold_book.py::test_the_v1_numbers_are_kept",
@@ -261,11 +265,7 @@ CI_ENFORCE_FROM = dt.date(2026, 12, 21)
 #: * ``expectancy_derisk_gate``: excluded for now. The live-results producer is
 #:   built first and the sizing rule is decided once weeks of figures exist
 #:   (alpha-engine-config-I15338, C).
-OWED_RULES: frozenset[str] = frozenset(
-    {
-        "stance_caps",
-    }
-)
+OWED_RULES: frozenset[str] = frozenset()
 
 
 @dataclasses.dataclass(frozen=True)

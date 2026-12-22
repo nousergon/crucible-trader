@@ -41,7 +41,7 @@ dependencies = [
     # Moved 4142c57 -> 4de391a (alpha-engine-config-I14129): that sha pins krepis
     # 0.59.96, the first the box package's `telegram.brief_alert` / `INFORMATIONAL`
     # imports need (the old sha pinned 0.59.90, which has neither).
-    "crucible @ git+https://github.com/nousergon/crucible@4de391a4aeb825ff10b9bd1710baf2bf285134d3",
+    "crucible @ git+https://github.com/nousergon/crucible@78d60d204e98bb1149fff7818a8b30efc3714433",
     # Reads the release wheel's `Requires-Dist` and compares it with this
     # lock's pins (`crucible_trader.release_env`). Already in the lock through
     # crucible; declared because this package imports it directly.
