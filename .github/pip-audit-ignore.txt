@@ -1,0 +1,10 @@
+# pip-audit findings suppressed in CI, one vulnerability id per line.
+# Each entry needs a reason, the approver and a review-by date. Remove it once
+# a fixed version exists, or when the date passes.
+#
+# lightgbm <= 4.7.0, no fixed release yet: an out-of-bounds write during SHAP
+# feature-contribution prediction (pred_contrib) on a crafted TEXT model file.
+# crucible-trader never imports lightgbm; it is installed only as a crucible
+# dependency, and the trader loads no model files (git grep on main, 2026-12-22).
+# Approved by Brian 2026-12-22 17:34Z (same exception as crucible#600). Review by 2027-01-31.
+GHSA-fhjh-xqqj-cjf5
