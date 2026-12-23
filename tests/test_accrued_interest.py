@@ -105,6 +105,25 @@ class TestTheLedgerHoldsIBsAccrual:
         assert ledger.cents(T, "DU1", INTEREST_RECEIVABLE) == 40
         assert second.document["clean"] is True
 
+    def test_a_posting_of_the_whole_balance_with_a_new_accrual_ties(self):
+        # 2026-12-03 shape: IB posted the whole $474.19 and accrued $9.25 anew
+        # the same day. The fall ($464.94) is short by the new accrual; the
+        # reconciler's measured posting settles it and the rest is income.
+        ledger = Ledger()
+        d1 = stmt(D1, 59_577.46, 474.19)
+        book_day(ledger, inputs(d1, None))
+        posted = stmt(D2, 60_051.65, 9.25)
+        second = book_day(ledger, inputs(posted, d1))
+        assert kinds(second) == [
+            ("interest_settlement", f"accrual/{D2}"),
+            ("interest_accrual", f"accrual/{D2}"),
+        ]
+        assert legs(second.entries[0]) == {CASH: 47419, INTEREST_RECEIVABLE: -47419}
+        assert legs(second.entries[1]) == {INTEREST_RECEIVABLE: 925, INTEREST_INCOME: -925}
+        assert second.entries[0].evidence["measured"]
+        assert ledger.cents(T, "DU1", INTEREST_RECEIVABLE) == 925
+        assert second.document["clean"] is True
+
     def test_a_posting_that_differs_from_the_fall_is_that_days_cash_gap(self):
         ledger = Ledger()
         d1 = stmt(D1, 1_000.0, 2.50)
