@@ -45,11 +45,13 @@ backfills every earlier journal day that has no views document yet.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 from collections.abc import Mapping, Sequence
 from typing import cast
 
+from crucible.calendar import is_trading_day
 from crucible.keys import trader_broker_statement_key, trader_reconciliation_key
 from crucible.store import Store
 
@@ -476,6 +478,13 @@ def _filed(store: Store) -> dict[str, str]:
 PNL_TODAY_METRIC = "ledger_pnl_today"
 
 
+def _sessions_skipped(start: str, end: str) -> list[str]:
+    """The NYSE sessions strictly between ``start`` and ``end``."""
+    first, last = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+    days = (first + dt.timedelta(days=n) for n in range(1, (last - first).days))
+    return [d.isoformat() for d in days if is_trading_day(d)]
+
+
 def pnl_today_metric(
     document: Mapping[str, object] | None, *, day: str, source_path: str, now: str
 ) -> dict[str, object]:
@@ -503,6 +512,17 @@ def pnl_today_metric(
         reason = str(pnl.get("reason") or "the day's P&L is not known")
         return {**row, "status": "UNREPORTED", "status_reason": reason}
     span = f"{pnl.get('from_trading_day')} to {pnl.get('to_trading_day')}"
+    skipped = _sessions_skipped(str(pnl.get("from_trading_day")), str(pnl.get("to_trading_day")))
+    if skipped:
+        # The views block keeps the whole span; the DAILY row does not pass
+        # several sessions' moves off as one day's.
+        return {
+            **row,
+            "status": "UNREPORTED",
+            "status_reason": (
+                f"{span} spans more than one session: no journal for {', '.join(skipped)}"
+            ),
+        }
     if pnl.get("ties") is not True:
         return {
             **row,

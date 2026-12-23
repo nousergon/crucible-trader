@@ -184,6 +184,14 @@ def test_an_unknown_day_is_unreported_with_its_reason_and_no_value():
     assert metric(None)["status"] == "UNREPORTED"
 
 
+def test_a_span_that_skips_a_session_is_not_a_days_pnl():
+    # 2026-12-21 is a session with no journal: the views span 12-18 to 12-22.
+    spanned = {**pnl(), "from_trading_day": "2026-12-18"}
+    row = metric({"pnl_today": spanned})
+    assert (row["status"], row["value"]) == ("UNREPORTED", None)
+    assert "no journal for 2026-12-21" in str(row["status_reason"])
+
+
 def test_lines_that_do_not_tie_fail():
     assert metric({"pnl_today": {**pnl(), "ties": False}})["status"] == "FAIL"
 
