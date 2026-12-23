@@ -546,10 +546,10 @@ def reconcile_cycle(
         # Step 5d': the ledger laid out for /page/books (trial balance by
         # account, running balances, tie-out), derived from the journals 5d
         # just wrote. Never raises (alpha-engine-config-I13753).
-        publish_ledger_views(ctx.store, day=day)
+        views_written = publish_ledger_views(ctx.store, day=day)
         # Step 5d'': the day's P&L from those views, as one metric row the
         # daily v2 notice reads. Never raises.
-        record_pnl_today(ctx, day=day, now=now)
+        record_pnl_today(ctx, day=day, now=now, written=views_written)
         # Step 5f': the statement's benchmark closes the panel does not carry,
         # captured before 5f so the month's last close is there when the
         # statement is filed (alpha-engine-config-I13201). Never raises.
@@ -1094,16 +1094,20 @@ def file_exception_score(ctx: RunContext, *, now: str) -> None:
             _LOG.warning("exception overdue metric for %s was NOT recorded", day, exc_info=True)
 
 
-def record_pnl_today(ctx: RunContext, *, day: str, now: str) -> None:
+def record_pnl_today(ctx: RunContext, *, day: str, now: str, written: Sequence[str] | None) -> None:
     """Record ``ledger_pnl_today`` from ``day``'s views document. Never
     raises: an unreadable document is an ``UNREPORTED`` row, and a failure to
-    record is logged, never allowed to change what the job decides or pages."""
+    record is logged, never allowed to change what the job decides or pages.
+
+    ``written`` is what this run's step 5d' published. Only a document this
+    run wrote is read: when the refresh failed, a copy left by an earlier run
+    of the same day could predate a correction, so the day reads unreported."""
     key = ledger_views_key(PAPER_FUND_TENANT, day)
     try:
         try:
             document = (
                 json.loads(ctx.store.get_bytes(key).decode("utf-8"))
-                if ctx.store.exists(key)
+                if written is not None and key in written
                 else None
             )
         except Exception:  # noqa: BLE001 - an unreadable views document is a row, not a raise

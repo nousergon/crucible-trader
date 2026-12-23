@@ -193,12 +193,14 @@ def test_the_reconcile_records_the_row_and_never_raises(tmp_path):
     recorded: list[dict[str, object]] = []
     ctx = SimpleNamespace(store=store, record_metric=recorded.append)
     now = NOW
-    record_pnl_today(ctx, day=D2, now=now)  # no views document
-    store.put_bytes(ledger_views_key(T, D2), b"{not json")
-    record_pnl_today(ctx, day=D2, now=now)  # an unreadable one
-    store.put_bytes(ledger_views_key(T, D2), json.dumps({"pnl_today": pnl()}).encode())
-    record_pnl_today(ctx, day=D2, now=now)
-    assert [r["status"] for r in recorded] == ["UNREPORTED", "UNREPORTED", "OK"]
+    key = ledger_views_key(T, D2)
+    record_pnl_today(ctx, day=D2, now=now, written=[])  # no views document
+    store.put_bytes(key, b"{not json")
+    record_pnl_today(ctx, day=D2, now=now, written=[key])  # an unreadable one
+    store.put_bytes(key, json.dumps({"pnl_today": pnl()}).encode())
+    record_pnl_today(ctx, day=D2, now=now, written=None)  # this run's refresh failed
+    record_pnl_today(ctx, day=D2, now=now, written=[key])
+    assert [r["status"] for r in recorded] == ["UNREPORTED"] * 3 + ["OK"]
 
 
 def test_a_failure_to_record_never_reaches_the_job(tmp_path):
@@ -206,4 +208,4 @@ def test_a_failure_to_record_never_reaches_the_job(tmp_path):
         raise RuntimeError("metric sink refused")
 
     ctx = SimpleNamespace(store=LocalStore(tmp_path), record_metric=refuse)
-    record_pnl_today(ctx, day=D2, now=NOW)  # logs, does not raise
+    record_pnl_today(ctx, day=D2, now=NOW, written=None)  # logs, does not raise
