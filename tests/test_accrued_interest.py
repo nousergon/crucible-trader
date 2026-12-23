@@ -124,6 +124,23 @@ class TestTheLedgerHoldsIBsAccrual:
         assert ledger.cents(T, "DU1", INTEREST_RECEIVABLE) == 925
         assert second.document["clean"] is True
 
+    @pytest.mark.parametrize("measured", [None, "474.19", True])
+    def test_a_posting_the_reconciler_did_not_measure_settles_the_fall(self, measured):
+        # A reconciliation without a numeric interest_usd (an older document,
+        # or one the reconciler could not split) leaves the inferred fall.
+        ledger = Ledger()
+        d1 = stmt(D1, 59_577.46, 474.19)
+        book_day(ledger, inputs(d1, None))
+        posted = stmt(D2, 60_051.65, 9.25)
+        day = inputs(posted, d1)
+        components = {**day.reconciliation["cash_components"], "interest_usd": measured}
+        day = dataclasses.replace(
+            day, reconciliation={**day.reconciliation, "cash_components": components}
+        )
+        second = book_day(ledger, day)
+        assert legs(second.entries[0]) == {CASH: 46494, INTEREST_RECEIVABLE: -46494}
+        assert "inferred" in second.entries[0].evidence
+
     def test_a_posting_that_differs_from_the_fall_is_that_days_cash_gap(self):
         ledger = Ledger()
         d1 = stmt(D1, 1_000.0, 2.50)
