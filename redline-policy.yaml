@@ -1,0 +1,24 @@
+# What only the owner merges here, beyond the shared rules of nousergon_lib.redline.
+# Read from the base of a change, so a change is judged by the rules it would replace.
+schema_version: 1
+# Code that decides what is traded, how much, when, and when it stops. Modules that only report are left out.
+# hard_risk, order_book, order_intent, order_router, kill_switch and gap_stop count in every repository.
+trading_paths:
+  crucible-trader:
+    - crucible_trader/box/session_watchdog.py
+    - crucible_trader/broker_session.py
+    - crucible_trader/commands.py
+    - crucible_trader/construction.py
+    - crucible_trader/daily_session.py
+    - crucible_trader/declared_inherited_positions.json
+    - crucible_trader/entry_timing.py
+    - crucible_trader/hold_book.py
+    - crucible_trader/inherited_positions.py
+    - crucible_trader/intraday_resolve.py
+    - crucible_trader/paper_smoke.py
+    - crucible_trader/pin_request.py
+    - crucible_trader/session.py
+    - crucible_trader/settings.py
+    - crucible_trader/sign_of_life.py
+    - crucible_trader/turnover_tripwire.py
+generated: [.basedpyright/baseline.json]
