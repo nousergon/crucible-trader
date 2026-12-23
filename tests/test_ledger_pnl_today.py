@@ -199,3 +199,11 @@ def test_the_reconcile_records_the_row_and_never_raises(tmp_path):
     store.put_bytes(ledger_views_key(T, D2), json.dumps({"pnl_today": pnl()}).encode())
     record_pnl_today(ctx, day=D2, now=now)
     assert [r["status"] for r in recorded] == ["UNREPORTED", "UNREPORTED", "OK"]
+
+
+def test_a_failure_to_record_never_reaches_the_job(tmp_path):
+    def refuse(_row: dict[str, object]) -> None:
+        raise RuntimeError("metric sink refused")
+
+    ctx = SimpleNamespace(store=LocalStore(tmp_path), record_metric=refuse)
+    record_pnl_today(ctx, day=D2, now=NOW)  # logs, does not raise
