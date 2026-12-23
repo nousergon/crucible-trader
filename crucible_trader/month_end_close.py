@@ -505,6 +505,12 @@ def _value(shares: int, close: float) -> int:
     return to_cents(Decimal(repr(close)) * shares)
 
 
+def market_value_cents(held: Mapping[str, int], marks: Mapping[str, float]) -> int:
+    """``held`` shares valued at ``marks`` (settled closes), each to the cent as
+    the close values it. A ticker with no mark is valued at nothing."""
+    return sum(_value(shares, marks[t]) for t, shares in held.items() if t in marks)
+
+
 def _move(lots: dict[str, _Lot], ticker: str, p: Any, kind: str) -> int:  # pyright: ignore[reportExplicitAny]
     """Apply one securities posting to the lots; return the realised cents."""
     lot = lots.setdefault(ticker, _Lot())

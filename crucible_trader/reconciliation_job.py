@@ -149,7 +149,11 @@ from crucible_trader.exception_record import (
 )
 from crucible_trader.exception_rules import file_rule_clears, registry
 from crucible_trader.ledger import Entry, load_journals, load_ledger, post_daily_ledger
-from crucible_trader.ledger_views import publish_ledger_views
+from crucible_trader.ledger_views import (
+    ledger_views_key,
+    pnl_today_metric,
+    publish_ledger_views,
+)
 from crucible_trader.month_end_close import close_prior_month
 from crucible_trader.month_rebuild import verify_month_rebuild
 from crucible_trader.order_intent_reconciliation import (
@@ -542,7 +546,10 @@ def reconcile_cycle(
         # Step 5d': the ledger laid out for /page/books (trial balance by
         # account, running balances, tie-out), derived from the journals 5d
         # just wrote. Never raises (alpha-engine-config-I13753).
-        publish_ledger_views(ctx.store, day=day)
+        views_written = publish_ledger_views(ctx.store, day=day)
+        # Step 5d'': the day's P&L from those views, as one metric row the
+        # daily v2 notice reads. Never raises.
+        record_pnl_today(ctx, day=day, now=now, written=views_written)
         # Step 5f': the statement's benchmark closes the panel does not carry,
         # captured before 5f so the month's last close is there when the
         # statement is filed (alpha-engine-config-I13201). Never raises.
@@ -1085,6 +1092,37 @@ def file_exception_score(ctx: RunContext, *, now: str) -> None:
             ctx.record_metric(overdue_row)
         except Exception:  # noqa: BLE001 - see docstring
             _LOG.warning("exception overdue metric for %s was NOT recorded", day, exc_info=True)
+
+
+def record_pnl_today(ctx: RunContext, *, day: str, now: str, written: Sequence[str] | None) -> None:
+    """Record ``ledger_pnl_today`` from ``day``'s views document. Never
+    raises: an unreadable document is an ``UNREPORTED`` row, and a failure to
+    record is logged, never allowed to change what the job decides or pages.
+
+    ``written`` is what this run's step 5d' published. Only a document this
+    run wrote is read: when the refresh failed, a copy left by an earlier run
+    of the same day could predate a correction, so the day reads unreported."""
+    key = ledger_views_key(PAPER_FUND_TENANT, day)
+    try:
+        try:
+            document = (
+                json.loads(ctx.store.get_bytes(key).decode("utf-8"))
+                if written is not None and key in written
+                else None
+            )
+        except Exception:  # noqa: BLE001 - an unreadable views document is a row, not a raise
+            _LOG.warning("ledger views for %s unreadable; P&L unreported", day, exc_info=True)
+            document = None
+        ctx.record_metric(
+            pnl_today_metric(
+                cast("dict[str, object]", document) if isinstance(document, dict) else None,
+                day=day,
+                source_path=key,
+                now=now,
+            )
+        )
+    except Exception:  # noqa: BLE001 - a report must never change the job's outcome
+        _LOG.warning("ledger_pnl_today for %s NOT recorded", day, exc_info=True)
 
 
 def _overdue_metric(
