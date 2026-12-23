@@ -6,7 +6,11 @@ whose figures cannot be known says so with a reason, never with zeros.
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 import pytest
+from crucible.store import LocalStore
 
 from crucible_trader.ledger import (
     CASH,
@@ -24,7 +28,13 @@ from crucible_trader.ledger import (
     Entry,
     Posting,
 )
-from crucible_trader.ledger_views import day_views
+from crucible_trader.ledger_views import (
+    PNL_TODAY_METRIC,
+    day_views,
+    ledger_views_key,
+    pnl_today_metric,
+)
+from crucible_trader.reconciliation_job import record_pnl_today
 
 T, A = PAPER_FUND_TENANT, "DU1"
 D1, D2 = "2026-12-21", "2026-12-22"
@@ -148,3 +158,44 @@ def test_a_day_with_nothing_held_needs_no_close():
     today = pnl(cash_only, source=lambda day, tickers: {})
     assert today["status"] == "known"
     assert today["total_cents"] == today["nav_change_cents"] == -100
+
+
+NOW = "2026-12-22T23:00:00Z"
+
+
+def metric(document):
+    return pnl_today_metric(document, day=D2, source_path="views/x.json", now=NOW)
+
+
+def test_the_metric_carries_a_tied_total_in_dollars():
+    row = metric({"pnl_today": pnl()})
+    assert (row["name"], row["status"], row["value"], row["unit"]) == (
+        PNL_TODAY_METRIC,
+        "OK",
+        17.25,
+        "usd",
+    )
+
+
+def test_an_unknown_day_is_unreported_with_its_reason_and_no_value():
+    row = metric({"pnl_today": pnl(source=lambda day, tickers: {})})
+    assert (row["status"], row["value"]) == ("UNREPORTED", None)
+    assert "no settled close" in str(row["status_reason"])
+    assert metric(None)["status"] == "UNREPORTED"
+
+
+def test_lines_that_do_not_tie_fail():
+    assert metric({"pnl_today": {**pnl(), "ties": False}})["status"] == "FAIL"
+
+
+def test_the_reconcile_records_the_row_and_never_raises(tmp_path):
+    store = LocalStore(tmp_path)
+    recorded: list[dict[str, object]] = []
+    ctx = SimpleNamespace(store=store, record_metric=recorded.append)
+    now = NOW
+    record_pnl_today(ctx, day=D2, now=now)  # no views document
+    store.put_bytes(ledger_views_key(T, D2), b"{not json")
+    record_pnl_today(ctx, day=D2, now=now)  # an unreadable one
+    store.put_bytes(ledger_views_key(T, D2), json.dumps({"pnl_today": pnl()}).encode())
+    record_pnl_today(ctx, day=D2, now=now)
+    assert [r["status"] for r in recorded] == ["UNREPORTED", "UNREPORTED", "OK"]

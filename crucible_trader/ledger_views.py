@@ -471,6 +471,48 @@ def _filed(store: Store) -> dict[str, str]:
     return filed
 
 
+#: The day's P&L row the reconcile records from the views document, read by
+#: `crucible.daily_notice` (which states the same name).
+PNL_TODAY_METRIC = "ledger_pnl_today"
+
+
+def pnl_today_metric(
+    document: Mapping[str, object] | None, *, day: str, source_path: str, now: str
+) -> dict[str, object]:
+    """``ledger_pnl_today``: the views document's ``pnl_today`` total in
+    dollars. ``OK`` only for a known day whose lines tie to the ledger's NAV;
+    a day the ledger cannot value is ``UNREPORTED`` with its reason and no
+    value, and lines that do not tie are ``FAIL``. A report, not a check: it
+    pages nothing and decides nothing."""
+    pnl = document.get("pnl_today") if document is not None else None
+    row: dict[str, object] = {
+        "name": PNL_TODAY_METRIC,
+        "module": "crucible_trader.ledger_views",
+        "metric_type": "operational",
+        "value": None,
+        "unit": "usd",
+        "n_floor": 0,
+        "source_path": source_path,
+        "last_updated_utc": now,
+    }
+    if not isinstance(pnl, dict):
+        return {**row, "status": "UNREPORTED", "status_reason": f"no views document for {day}"}
+    pnl = cast("dict[str, object]", pnl)
+    total = pnl.get("total_cents")
+    if pnl.get("status") != "known" or not isinstance(total, int) or isinstance(total, bool):
+        reason = str(pnl.get("reason") or "the day's P&L is not known")
+        return {**row, "status": "UNREPORTED", "status_reason": reason}
+    span = f"{pnl.get('from_trading_day')} to {pnl.get('to_trading_day')}"
+    if pnl.get("ties") is not True:
+        return {
+            **row,
+            "value": total / 100,
+            "status": "FAIL",
+            "status_reason": f"{span}: the P&L lines do not tie to the ledger's NAV change",
+        }
+    return {**row, "value": total / 100, "status": "OK", "status_reason": span}
+
+
 def publish_ledger_views(
     store: Store, *, day: str, tenant: str = PAPER_FUND_TENANT
 ) -> list[str] | None:
