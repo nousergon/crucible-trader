@@ -104,7 +104,7 @@ AAA_WAIVER = DividendWaiver(
 )
 
 STALE = {"klass": "stale_anchor", "instrument": "ACCT", "detail": "anchor statement is 2026-10-30"}
-INTEREST = {"klass": "cash_delta", "instrument": "USD", "delta": 123.45, "side": "broker_over"}
+INTEREST = {"klass": "cash_delta", "instrument": "USD", "delta": 107.69, "side": "broker_over"}
 AAA = {"klass": "corporate_action", "instrument": "AAA", "delta": -12.34, "side": "broker"}
 AAA_OWED = {"ticker": "AAA", "pay_date": "2026-10-29", "amount_usd": 12.34}
 
@@ -124,7 +124,7 @@ def store(tmp_path: pathlib.Path) -> LocalStore:
         put(f"trader/broker_statements/{day}.json", stmt(day, accrued))
     records = {
         "2026-11-03": [exception(1, "2026-11-03", "stale_anchor", instrument="ACCT", unit=None)],
-        "2026-11-04": [exception(2, "2026-11-04", "cash_delta", amount=123.45)],
+        "2026-11-04": [exception(2, "2026-11-04", "cash_delta", amount=107.69)],
         "2026-11-09": [
             exception(
                 3, "2026-11-09", "corporate_action", amount=-12.34, instrument="AAA", unit=None
@@ -201,8 +201,8 @@ class TestTheThreeRealBreaks:
             "accrued_next_day_usd": 5.27,
             "accrual_fall_usd": 105.85,
             "accrued_that_day_usd": 1.84,
-            "interest_posted_usd": 123.45,
-            "gap_usd": 123.45,
+            "interest_posted_usd": 107.69,
+            "gap_usd": 107.69,
             "difference_usd": 0.0,
             "tolerance_usd": 0.05,
         }
@@ -531,7 +531,7 @@ R1, R2 = er.RULES[0], er.RULES[1]
 STMTS = {
     d: stmt(d, a) for d, a in (("2026-11-03", 109.28), ("2026-11-04", 3.43), ("2026-11-05", 5.27))
 }
-CASH = exception(2, "2026-11-04", "cash_delta", amount=123.45)
+CASH = exception(2, "2026-11-04", "cash_delta", amount=107.69)
 
 
 @pytest.mark.parametrize(
