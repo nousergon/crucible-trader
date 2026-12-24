@@ -4,12 +4,10 @@
 date (:mod:`crucible_trader.corporate_action_feed`), read from the trader's own
 stored broker statement for that session. A dividend whose record date is
 BEFORE the trader's first stored statement has no such statement, and its
-entitlement was left unresolved: on 2026-10-30 SPY's dividend (ex-date
-2026-09-18, record session 2026-09-17, first stored statement 2026-10-09)
-failed the reconcile as `corporate_action_check_incomplete`.
+entitlement would be unresolved, failing the reconcile as
+`corporate_action_check_incomplete`.
 
-Brian's ruling (2026-10-30, "can't you just back into it?"): DERIVE the
-entitlement rather than ask for it. Each entry in
+So the entitlement is DERIVED rather than asked for. Each entry in
 the store's ``dividend_entitlements`` declaration names the shares held at the record session,
 where they were read, and is marked ``estimated``. It is then CROSS-CHECKED by
 the credit itself: the owed amount (shares x amount per share) must agree with
@@ -25,13 +23,11 @@ them (:class:`~crucible_trader.reconciliation.OwedDividend`).
 **Declared waivers** (`alpha-engine-config-I12024`). An owed dividend the
 broker will never credit would fail every reconcile from
 :data:`~crucible_trader.reconciliation.OWED_DIVIDEND_MAX_DAYS` until it ages
-out of :data:`OWED_LOOKBACK_DAYS`. Measured 2026-11-09: IB's paper account
-credited neither MU's 2026-10-29 dividend (11.85, 79 shares held at the
-2026-10-13 record session) nor SPY's 2026-10-30 one (18.89) -- broker cash
-agreed with fills and interest alone on every session from each pay date to
-2026-11-09. Each entry in the store's ``dividend_waivers`` declaration names one owed dividend
-by ticker, pay date and EXACT amount, with the ruling, its date and the
-evidence. A waiver takes the dividend out of the owed list and the reconciler
+out of :data:`OWED_LOOKBACK_DAYS`; a paper account has been seen to skip
+dividends entirely. Each entry in the store's ``dividend_waivers``
+declaration names one owed dividend by ticker, pay date and EXACT amount,
+with the ruling, its date and the evidence. A waiver takes the dividend out
+of the owed list and the reconciler
 records it as ``dividends_waived`` (:class:`~crucible_trader.reconciliation.DividendWaiver`);
 an amount off by a cent is refused, and a dividend nobody waived still fails.
 

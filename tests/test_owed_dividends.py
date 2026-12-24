@@ -1,7 +1,7 @@
 """Dividends the broker credits after their pay date, and declared entitlements.
 
-`alpha-engine-config-I12376`. IB's paper account credited MU's 2026-10-29
-dividend late, and SPY's 2026-10-30 dividend has a record session (2026-09-17)
+`alpha-engine-config-I12376`. IB's paper account credited AAA's 2026-10-29
+dividend late, and BBB's 2026-10-30 dividend has a record session (2026-09-17)
 before the trader's first stored statement. The negative cases are the point: a
 credit that does not agree with what was owed stays a `cash_delta`, and an
 entitlement that is derived is marked estimated.
@@ -40,18 +40,18 @@ from crucible_trader.reconciliation_job import (
 from tests.ledger_declarations_support import seed_declarations
 
 SPY_ENTITLEMENT = DeclaredEntitlement(
-    ticker="SPY",
+    ticker="BBB",
     pay_date="2026-10-30",
     record_session="2026-09-17",
     entitled_shares=10,
-    amount_per_share=1.888834,
+    amount_per_share=5.678,
     source="v1 close positions",
     ruling="r",
 )
 DAY = "2026-11-02"
 PREV = "2026-10-30"
-MU = OwedDividend("MU", "2026-10-29", 11.85)
-SPY = OwedDividend("SPY", "2026-10-30", 18.89, "declared: v1 IB positions", True)
+AAA = OwedDividend("AAA", "2026-10-29", 12.34)
+BBB = OwedDividend("BBB", "2026-10-30", 56.78, "declared: v1 IB positions", True)
 
 
 def run(broker_cash, owed=(), day=DAY, actions=(), resolved=("AAA",)):
@@ -75,49 +75,49 @@ def test_a_genesis_day_keeps_its_declared_owed_dividends_outstanding():
         corporate_actions=CorporateActionSet(frozenset({"AAA"}), ()),
         previous_trading_day=PREV,
         genesis=True,
-        owed_dividends=(MU, SPY),
+        owed_dividends=(AAA, BBB),
     )
     result = reconcile(inputs)
-    assert result.dividends_owed == (MU, SPY)
-    assert {r["ticker"] for r in result.to_document()["dividends_owed"]} == {"MU", "SPY"}
+    assert result.dividends_owed == (AAA, BBB)
+    assert {r["ticker"] for r in result.to_document()["dividends_owed"]} == {"AAA", "BBB"}
 
 
 class TestLateCredit:
     def test_a_credit_equal_to_what_was_owed_is_explained(self):
-        _, result = run(1_000.0 + 11.85 + 18.89, owed=(MU, SPY))
+        _, result = run(1_000.0 + 12.34 + 56.78, owed=(AAA, BBB))
         assert result.clean
-        assert {c.ticker for c in result.dividend_credits} == {"MU", "SPY"}
+        assert {c.ticker for c in result.dividend_credits} == {"AAA", "BBB"}
         doc = result.to_document()
-        assert {r["ticker"] for r in doc["dividend_credits"]} == {"MU", "SPY"}
-        assert [r["estimated"] for r in doc["dividend_credits"] if r["ticker"] == "SPY"] == [True]
+        assert {r["ticker"] for r in doc["dividend_credits"]} == {"AAA", "BBB"}
+        assert [r["estimated"] for r in doc["dividend_credits"] if r["ticker"] == "BBB"] == [True]
         assert doc["dividends_owed"] == []
 
     def test_one_of_two_credited_matches_only_that_one(self):
-        _, result = run(1_000.0 + 18.89, owed=(MU, SPY))
+        _, result = run(1_000.0 + 56.78, owed=(AAA, BBB))
         assert result.clean
-        assert [c.ticker for c in result.dividend_credits] == ["SPY"]
-        assert result.dividends_owed == (MU,)
+        assert [c.ticker for c in result.dividend_credits] == ["BBB"]
+        assert result.dividends_owed == (AAA,)
 
     def test_nothing_credited_within_the_window_is_not_a_finding(self):
-        _, result = run(1_000.0, owed=(MU, SPY))
+        _, result = run(1_000.0, owed=(AAA, BBB))
         assert result.clean
         assert result.dividend_credits == ()
         # The day's document shows the open list it was checked against.
-        assert [r["ticker"] for r in result.to_document()["dividends_owed"]] == ["MU", "SPY"]
+        assert [r["ticker"] for r in result.to_document()["dividends_owed"]] == ["AAA", "BBB"]
 
     def test_a_credit_that_disagrees_with_the_derived_entitlement_stays_a_cash_delta(self):
-        # 11 shares' worth of SPY, not the 10 derived: the credit never confirms itself.
-        _, result = run(1_000.0 + round(11 * 1.888834, 2), owed=(SPY,))
+        # 11 shares' worth of BBB, not the 10 derived: the credit never confirms itself.
+        _, result = run(1_000.0 + round(11 * 5.678, 2), owed=(BBB,))
         assert [d.klass for d in result.discrepancies] == ["cash_delta"]
         assert result.dividend_credits == ()
 
     def test_an_owed_dividend_past_the_window_is_a_finding(self):
-        _, result = run(1_000.0, owed=(MU,), day="2026-11-09")
+        _, result = run(1_000.0, owed=(AAA,), day="2026-11-09")
         assert [d.klass for d in result.discrepancies] == ["corporate_action"]
         assert "still not credited after 11 days" in result.discrepancies[0].detail
 
     def test_the_control_arm_still_catches_every_plant(self):
-        inputs, _ = run(1_000.0 + 11.85, owed=(MU, SPY))
+        inputs, _ = run(1_000.0 + 12.34, owed=(AAA, BBB))
         assert run_control_arm(inputs).passed
 
 
@@ -141,8 +141,8 @@ def legacy_mu_result():
         "discrepancies": [
             {
                 "klass": "corporate_action",
-                "instrument": "MU",
-                "detail": "cash is short exactly the MU dividend (11.85); "
+                "instrument": "AAA",
+                "detail": "cash is short exactly the AAA dividend (12.34); "
                 "it is not applied on the broker side",
             }
         ]
@@ -152,12 +152,12 @@ def legacy_mu_result():
 class TestOwedFromStoredResults:
     def test_a_legacy_result_row_is_read_as_owed(self):
         owed = owed_dividends({"2026-10-29": legacy_mu_result()}, today=DAY, declared={})
-        assert owed == (MU,)
+        assert owed == (AAA,)
 
     def test_a_credited_dividend_is_no_longer_owed(self):
         results = {
             "2026-10-29": legacy_mu_result(),
-            "2026-10-30": {"dividend_credits": [{"ticker": "MU", "pay_date": "2026-10-29"}]},
+            "2026-10-30": {"dividend_credits": [{"ticker": "AAA", "pay_date": "2026-10-29"}]},
         }
         assert owed_dividends(results, today=DAY, declared={}) == ()
 
@@ -169,9 +169,9 @@ class TestOwedFromStoredResults:
         assert owed_dividends({}, today="2026-10-30", declared=declared) == ()
         (spy,) = owed_dividends({}, today=DAY, declared=declared)
         assert (spy.ticker, spy.pay_date, spy.amount_usd, spy.estimated) == (
-            "SPY",
+            "BBB",
             "2026-10-30",
-            18.89,
+            56.78,
             True,
         )
         assert spy.entitlement_source.startswith("declared: ")
@@ -214,7 +214,7 @@ class TestTheJobCarriesOwedDividends:
         ctx = self.ctx(store, dt.date(2026, 11, 2))
         result = reconcile_cycle(
             ctx,
-            source=self.source(1_000.0 + 11.85 + 18.89),
+            source=self.source(1_000.0 + 12.34 + 56.78),
             fills=(),
             cash_flows=(),
             corporate_actions=CorporateActionSet(frozenset({"AAA"})),
@@ -223,7 +223,7 @@ class TestTheJobCarriesOwedDividends:
             dividend_waivers=(),
         )
         assert result.clean
-        assert {c.ticker for c in result.dividend_credits} == {"MU", "SPY"}
+        assert {c.ticker for c in result.dividend_credits} == {"AAA", "BBB"}
 
     def test_a_wrong_credit_still_pages(self, tmp_path):
         store = LocalStore(tmp_path)

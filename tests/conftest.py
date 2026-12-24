@@ -94,7 +94,7 @@ portfolio:
 def recipe_yaml(name: str, *, cost: str = FLAT_COST, registered_at: str = "2026-09-01") -> str:
     return (
         f"slot: s\nname: {name}\nregistered_at: '{registered_at}'\n"
-        f"notes: fixture recipe for {name}\nspec:\n  benchmark: SPY\n{cost}"
+        f"notes: fixture recipe for {name}\nspec:\n  benchmark: BBB\n{cost}"
         "  rules:\n    - rule_id: profit_take\n      params:\n        profit_take_pct: 0.25\n"
     )
 
@@ -145,7 +145,7 @@ def seat_champion(store: LocalStore, slot: str, arm_id: str, **overrides: object
 
 def _panel(days: list[dt.date]) -> pd.DataFrame:
     rows = []
-    for seed, ticker in enumerate([*TICKERS, "SPY"]):
+    for seed, ticker in enumerate([*TICKERS, "BBB"]):
         rng = random.Random(1000 + seed)
         price = 50.0 + 10 * seed
         drift = rng.gauss(0.0004, 0.0008)
