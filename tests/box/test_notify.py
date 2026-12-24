@@ -25,6 +25,8 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     monkeypatch.delenv("FLOW_DOCTOR_TELEGRAM_THREAD_CRITICAL", raising=False)
+    for topic in ("CRITICAL", "OPS_HEALTH", "TRADES"):
+        monkeypatch.delenv(f"TELEGRAM_TOPIC_{topic}", raising=False)
     monkeypatch.setenv("FLOW_DOCTOR_TELEGRAM_THREAD_TRADES", str(TRADES))
     monkeypatch.setenv("FLOW_DOCTOR_TELEGRAM_THREAD_OPS_HEALTH", str(OPS))
     monkeypatch.setattr(notify, "_REROUTE_REPORTED", set())
@@ -219,14 +221,29 @@ def test_unset_or_malformed_topic_ids_fall_back_to_the_bare_chat(
     assert notify._topic_thread_id("no-such-severity") is None  # pyright: ignore[reportPrivateUsage]
 
 
+def test_the_topic_name_without_flow_doctor_wins_over_the_old_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """flow-doctor is being retired: ``TELEGRAM_TOPIC_*`` is the name, and the
+    executor's ``FLOW_DOCTOR_TELEGRAM_THREAD_*`` is read only when it is unset."""
+    monkeypatch.setenv("TELEGRAM_TOPIC_TRADES", "33")
+    monkeypatch.setenv("TELEGRAM_TOPIC_OPS_HEALTH", "  ")
+    assert notify._topic_thread_id("info") == 33  # pyright: ignore[reportPrivateUsage]
+    assert notify._topic_thread_id("warning") == OPS  # pyright: ignore[reportPrivateUsage]
+
+
 def test_no_flow_doctor_import_and_no_new_secret_names() -> None:
     import pathlib
 
     text = pathlib.Path(notify.__file__).read_text(encoding="utf-8")
     assert "flow_doctor" not in text.replace("FLOW_DOCTOR_TELEGRAM_THREAD_", "")
-    assert set(re.findall(r'"(FLOW_DOCTOR_TELEGRAM_THREAD_[A-Z_]+)"', text)) == {
-        "FLOW_DOCTOR_TELEGRAM_THREAD_CRITICAL",
-        "FLOW_DOCTOR_TELEGRAM_THREAD_OPS_HEALTH",
-        "FLOW_DOCTOR_TELEGRAM_THREAD_TRADES",
+    assert set(re.findall(r'"([A-Z_]+_)"', text)) == {
+        "TELEGRAM_TOPIC_",
+        "FLOW_DOCTOR_TELEGRAM_THREAD_",
+    }
+    assert set(re.findall(r'"(CRITICAL|OPS_HEALTH|TRADES)"', text)) == {
+        "CRITICAL",
+        "OPS_HEALTH",
+        "TRADES",
     }
     assert not re.search(r"^\s*(from|import)\s+(boto3|flow_doctor|nousergon_lib)", text, re.M)

@@ -66,7 +66,9 @@ SESSION_WATCHDOG_AUTO_FIX = (
     "minutes) to 10 minutes before the close, at most twice a day (never one an operator "
     "stopped, never under the kill switch); each restart sends its own notice"
 )
-TRADER_ENV = Path("/home/ec2-user/alpha-engine-config/crucible-trader/trader.env")
+#: Read through the executor's settings link (crucible-executor#702), so the
+#: trader's settings can move repositories by repointing the link alone.
+TRADER_ENV = Path("/home/ec2-user/alpha-engine/infrastructure/trader-settings/trader.env")
 RUNS_PREFIX = "runs/trader.session/"
 #: The session's order book, read for the broker cost each sale realizes against.
 ORDER_BOOK_PREFIX = "trader/order_books/"
