@@ -1,8 +1,8 @@
 """Tier-2 rule clears, the audit sample and demotion (alpha-engine-config-I13747).
 
-The fixtures are the three real breaks that waited for Brian on 2026-11-16,
-cut down to the fields the rules read: 11-03 (stale anchor, R3), 11-04 (IB
-posted October interest, R1) and 11-09 (the MU dividend he waived, R2).
+The fixtures are three kinds of break, cut down to the fields the rules read:
+a stale anchor (R3), posted interest (R1) and a waived dividend (R2). The
+instruments and amounts are synthetic.
 """
 
 from __future__ import annotations
@@ -99,14 +99,14 @@ def proposal(n, day, klass, nature="defect"):
     }
 
 
-MU_WAIVER = DividendWaiver(
-    "MU", "2026-10-29", 11.85, "Brian 2026-11-09: waive the MU dividend", "2026-11-09", ("x",)
+AAA_WAIVER = DividendWaiver(
+    "AAA", "2026-10-29", 12.34, "operator: waive the AAA dividend", "2026-11-09", ("x",)
 )
 
 STALE = {"klass": "stale_anchor", "instrument": "ACCT", "detail": "anchor statement is 2026-10-30"}
-INTEREST = {"klass": "cash_delta", "instrument": "USD", "delta": 107.69, "side": "broker_over"}
-MU = {"klass": "corporate_action", "instrument": "MU", "delta": -11.85, "side": "broker"}
-MU_OWED = {"ticker": "MU", "pay_date": "2026-10-29", "amount_usd": 11.85}
+INTEREST = {"klass": "cash_delta", "instrument": "USD", "delta": 123.45, "side": "broker_over"}
+AAA = {"klass": "corporate_action", "instrument": "AAA", "delta": -12.34, "side": "broker"}
+AAA_OWED = {"ticker": "AAA", "pay_date": "2026-10-29", "amount_usd": 12.34}
 
 
 @pytest.fixture
@@ -118,16 +118,16 @@ def store(tmp_path: pathlib.Path) -> LocalStore:
     put("trader/reconciliation/2026-11-05.json", rec("2026-11-05"))
     put(
         "trader/reconciliation/2026-11-09.json",
-        rec("2026-11-09", [MU], dividends_owed=[MU_OWED]),
+        rec("2026-11-09", [AAA], dividends_owed=[AAA_OWED]),
     )
     for day, accrued in (("2026-11-03", 109.28), ("2026-11-04", 3.43), ("2026-11-05", 5.27)):
         put(f"trader/broker_statements/{day}.json", stmt(day, accrued))
     records = {
         "2026-11-03": [exception(1, "2026-11-03", "stale_anchor", instrument="ACCT", unit=None)],
-        "2026-11-04": [exception(2, "2026-11-04", "cash_delta", amount=107.69)],
+        "2026-11-04": [exception(2, "2026-11-04", "cash_delta", amount=123.45)],
         "2026-11-09": [
             exception(
-                3, "2026-11-09", "corporate_action", amount=-11.85, instrument="MU", unit=None
+                3, "2026-11-09", "corporate_action", amount=-12.34, instrument="AAA", unit=None
             )
         ],
     }
@@ -152,8 +152,8 @@ def store(tmp_path: pathlib.Path) -> LocalStore:
 
 
 @pytest.fixture(autouse=True)
-def mu_waiver(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(er, "load_declared_waivers", lambda _store: (MU_WAIVER,))
+def aaa_waiver(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(er, "load_declared_waivers", lambda _store: (AAA_WAIVER,))
 
 
 def drop(store, key):
@@ -201,8 +201,8 @@ class TestTheThreeRealBreaks:
             "accrued_next_day_usd": 5.27,
             "accrual_fall_usd": 105.85,
             "accrued_that_day_usd": 1.84,
-            "interest_posted_usd": 107.69,
-            "gap_usd": 107.69,
+            "interest_posted_usd": 123.45,
+            "gap_usd": 123.45,
             "difference_usd": 0.0,
             "tolerance_usd": 0.05,
         }
@@ -272,7 +272,7 @@ class TestWhenARuleDoesNotClear:
         monkeypatch.setattr(er, "load_declared_waivers", lambda _store: ())
         store.put_bytes(
             "trader/reconciliation/2026-11-10.json",
-            json.dumps(rec("2026-11-10", dividend_credits=[MU_OWED])).encode(),
+            json.dumps(rec("2026-11-10", dividend_credits=[AAA_OWED])).encode(),
         )
         document, _ = file_clears(store)
         (r2,) = [c for c in document["clears"] if c["decided_by"] == "rule:R2"]
@@ -327,7 +327,7 @@ class TestSplitPending:
         assert found is None and "returns for review" in why
 
     def test_a_dividend_break_is_not_a_split(self, store):
-        record = exception(3, "2026-11-09", "corporate_action", amount=-11.85, instrument="MU")
+        record = exception(3, "2026-11-09", "corporate_action", amount=-12.34, instrument="AAA")
         found, _ = er.evaluate(er.RULES[3], record, er.StoreRecords(store), as_of=AS_OF)
         assert found is None
 
@@ -531,7 +531,7 @@ R1, R2 = er.RULES[0], er.RULES[1]
 STMTS = {
     d: stmt(d, a) for d, a in (("2026-11-03", 109.28), ("2026-11-04", 3.43), ("2026-11-05", 5.27))
 }
-CASH = exception(2, "2026-11-04", "cash_delta", amount=107.69)
+CASH = exception(2, "2026-11-04", "cash_delta", amount=123.45)
 
 
 @pytest.mark.parametrize(
@@ -571,24 +571,24 @@ def test_r1_refusals(record, records, why):
     ("record", "records", "why"),
     [
         (
-            exception(3, "2026-11-09", "corporate_action", amount=-11.85, instrument="MU"),
+            exception(3, "2026-11-09", "corporate_action", amount=-12.34, instrument="AAA"),
             FakeRecords(),
             "no reconciliation",
         ),
         (
-            exception(3, "2026-11-09", "corporate_action", amount=None, instrument="MU"),
+            exception(3, "2026-11-09", "corporate_action", amount=None, instrument="AAA"),
             FakeRecords({"2026-11-09": {**rec("2026-11-09"), "dividends_owed": None}}),
             "not a dividend break",
         ),
         (
-            exception(3, "2026-11-09", "corporate_action", amount=-11.85, instrument="MU"),
+            exception(3, "2026-11-09", "corporate_action", amount=-12.34, instrument="AAA"),
             FakeRecords({"2026-11-09": {**rec("2026-11-09"), "dividends_owed": None}}),
             "not a dividend break",
         ),
     ],
 )
 def test_r2_refusals(record, records, why):
-    found, reason = er.evaluate(R2, record, records, as_of=AS_OF, waivers=(MU_WAIVER,))
+    found, reason = er.evaluate(R2, record, records, as_of=AS_OF, waivers=(AAA_WAIVER,))
     assert found is None and why in reason
 
 
