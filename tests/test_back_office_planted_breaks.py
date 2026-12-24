@@ -38,7 +38,6 @@ from crucible_trader import (
     month_end_close,
     month_rebuild,
     performance_statement,
-    reconciliation_job,
 )
 from crucible_trader.broker_statement import BrokerStatement
 from crucible_trader.exception_decision import (
@@ -58,6 +57,7 @@ from crucible_trader.reconciliation_job import (
     ReconciliationDiscrepancyError,
     reconcile_cycle,
 )
+from tests.ledger_declarations_support import seed_declarations
 
 T = PAPER_FUND_TENANT
 DAYS = ("2026-11-25", "2026-11-27", "2026-11-30")
@@ -118,7 +118,6 @@ def store(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> LocalStore
     monkeypatch.setattr(
         ledger, "_panel_closes", lambda _store: lambda _day, names: dict.fromkeys(names, 1.0)
     )
-    monkeypatch.setattr(reconciliation_job, "load_declared_entitlements", lambda: {})
     return LocalStore(tmp_path)
 
 
@@ -333,6 +332,7 @@ def test_every_planted_break_is_caught(tmp_path, monkeypatch):
     hits = 0
     for i, plant in enumerate(PLANTS):
         store = LocalStore(tmp_path / str(i))
+        seed_declarations(store)  # undo() below drops conftest's absent-reads-empty default
         monkeypatch.undo()
         # undo() also drops conftest's Flex override; never read the real prefix.
         monkeypatch.setenv("CRUCIBLE_TRADER_IB_FLEX_URI", str(tmp_path / "empty-flex"))
@@ -340,7 +340,6 @@ def test_every_planted_break_is_caught(tmp_path, monkeypatch):
         monkeypatch.setattr(
             ledger, "_panel_closes", lambda _s: lambda _d, names: dict.fromkeys(names, 1.0)
         )
-        monkeypatch.setattr(reconciliation_job, "load_declared_entitlements", lambda: {})
         hits += caught(store, plant, run_month(store, plant)) == []
     assert hits / len(PLANTS) == 1.0
 

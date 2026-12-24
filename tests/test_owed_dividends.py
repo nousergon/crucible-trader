@@ -9,20 +9,18 @@ entitlement that is derived is marked estimated.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
-import pathlib
 
 import pytest
 from crucible.keys import trader_reconciliation_key as reconciliation_key
+from crucible.ledger_declarations import DeclaredEntitlement
 from crucible.runner import RunContext
 from crucible.store import LocalStore
 
 from crucible_trader.broker_statement import BrokerStatement
 from crucible_trader.dividend_entitlements import (
-    DeclaredEntitlementError,
-    declared_owed,
-    load_declared_entitlements,
     owed_dividends,
 )
 from crucible_trader.reconciliation import (
@@ -39,7 +37,17 @@ from crucible_trader.reconciliation_job import (
     reconcile_cycle,
     stored_results,
 )
+from tests.ledger_declarations_support import seed_declarations
 
+SPY_ENTITLEMENT = DeclaredEntitlement(
+    ticker="SPY",
+    pay_date="2026-10-30",
+    record_session="2026-09-17",
+    entitled_shares=10,
+    amount_per_share=1.888834,
+    source="v1 close positions",
+    ruling="r",
+)
 DAY = "2026-11-02"
 PREV = "2026-10-30"
 MU = OwedDividend("MU", "2026-10-29", 11.85)
@@ -157,7 +165,7 @@ class TestOwedFromStoredResults:
         assert owed_dividends({"2026-10-28": legacy_mu_result()}, today=DAY, declared={}) == ()
 
     def test_a_declared_entitlement_is_owed_after_its_pay_date_only(self):
-        declared = load_declared_entitlements()
+        declared = {SPY_ENTITLEMENT.dividend: SPY_ENTITLEMENT}
         assert owed_dividends({}, today="2026-10-30", declared=declared) == ()
         (spy,) = owed_dividends({}, today=DAY, declared=declared)
         assert (spy.ticker, spy.pay_date, spy.amount_usd, spy.estimated) == (
@@ -167,35 +175,6 @@ class TestOwedFromStoredResults:
             True,
         )
         assert spy.entitlement_source.startswith("declared: ")
-
-
-class TestDeclaredFile:
-    def test_the_shipped_spy_entitlement_is_ten_shares_and_estimated(self):
-        entry = load_declared_entitlements()[("SPY", "2026-10-30")]
-        assert entry["entitled_shares"] == 10
-        assert entry["record_session"] == "2026-09-17"
-        assert declared_owed(entry).amount_usd == 18.89
-
-    @pytest.mark.parametrize(
-        ("field", "value"),
-        [("estimated", False), ("entitled_shares", 2.5), ("amount_per_share", 0), ("ruling", "")],
-    )
-    def test_a_malformed_entry_is_refused(self, tmp_path: pathlib.Path, field, value):
-        entry = {
-            "ticker": "SPY",
-            "pay_date": "2026-10-30",
-            "record_session": "2026-09-17",
-            "entitled_shares": 10,
-            "amount_per_share": 1.888834,
-            "estimated": True,
-            "source": "s",
-            "ruling": "r",
-            field: value,
-        }
-        path = tmp_path / "d.json"
-        path.write_text(json.dumps({"schema_version": 1, "entitlements": [entry]}))
-        with pytest.raises(DeclaredEntitlementError):
-            load_declared_entitlements(path)
 
 
 class TestTheJobCarriesOwedDividends:
@@ -225,6 +204,9 @@ class TestTheJobCarriesOwedDividends:
             trader_broker_statement_key(PREV), json.dumps(anchor.to_document()).encode()
         )
         store.put_bytes(reconciliation_key("2026-10-29"), json.dumps(legacy_mu_result()).encode())
+        seed_declarations(
+            store, entitlements=[dataclasses.asdict(SPY_ENTITLEMENT) | {"estimated": True}]
+        )
 
     def test_a_late_credit_of_mu_and_spy_reconciles_clean(self, tmp_path):
         store = LocalStore(tmp_path)
@@ -256,30 +238,6 @@ class TestTheJobCarriesOwedDividends:
                 corporate_actions=CorporateActionSet(frozenset({"AAA"})),
                 dividend_waivers=(),
             )
-
-
-class TestDeclaredFileShape:
-    @pytest.mark.parametrize(
-        "document",
-        [
-            [],
-            {"schema_version": 2, "entitlements": []},
-            {"schema_version": 1, "entitlements": {}},
-            {"schema_version": 1, "entitlements": ["SPY"]},
-        ],
-    )
-    def test_a_malformed_file_is_refused(self, tmp_path: pathlib.Path, document):
-        path = tmp_path / "d.json"
-        path.write_text(json.dumps(document))
-        with pytest.raises(DeclaredEntitlementError):
-            load_declared_entitlements(path)
-
-    def test_a_second_entitlement_for_the_same_dividend_is_refused(self, tmp_path):
-        entry = load_declared_entitlements()[("SPY", "2026-10-30")]
-        path = tmp_path / "d.json"
-        path.write_text(json.dumps({"schema_version": 1, "entitlements": [entry, entry]}))
-        with pytest.raises(DeclaredEntitlementError, match="second entitlement"):
-            load_declared_entitlements(path)
 
 
 def test_a_current_result_is_read_from_its_dividends_unpaid_field():

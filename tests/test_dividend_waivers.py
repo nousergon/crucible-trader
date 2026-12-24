@@ -21,7 +21,6 @@ from crucible.store import LocalStore
 
 from crucible_trader.broker_statement import BrokerStatement
 from crucible_trader.dividend_entitlements import (
-    DeclaredEntitlementError,
     declared_owed,
     load_declared_entitlements,
     load_declared_waivers,
@@ -41,6 +40,7 @@ from crucible_trader.reconciliation_job import (
     ReconciliationDiscrepancyError,
     reconcile_cycle,
 )
+from tests.ledger_declarations_support import seed_declarations
 
 DAY = "2026-11-10"
 PREV = "2026-11-09"
@@ -136,72 +136,58 @@ class TestTheReconciler:
         assert verdict.passed, verdict.reason()
 
 
-class TestTheDeclaredFile:
-    def test_the_shipped_waivers_are_exactly_mu_and_spy(self):
-        waivers = load_declared_waivers()
-        assert [(w.ticker, w.pay_date, w.amount_usd) for w in waivers] == [
-            ("MU", "2026-10-29", 11.85),
-            ("SPY", "2026-10-30", 18.89),
-        ]
-        for w in waivers:
-            assert w.ruling and w.ruled_on == "2026-11-09"
-            assert "IB paper account did not credit" in w.evidence
+#: The declarations as the store holds them (the strategy tree publishes them).
+DECLARED_WAIVERS = [
+    {
+        "ticker": "MU",
+        "pay_date": "2026-10-29",
+        "amount_usd": 11.85,
+        "ruling": "r",
+        "ruled_on": "2026-11-09",
+        "evidence": ["IB paper account did not credit"],
+    },
+    {
+        "ticker": "SPY",
+        "pay_date": "2026-10-30",
+        "amount_usd": 18.89,
+        "ruling": "r",
+        "ruled_on": "2026-11-09",
+        "evidence": ["IB paper account did not credit"],
+    },
+]
+DECLARED_ENTITLEMENTS = [
+    {
+        "ticker": "SPY",
+        "pay_date": "2026-10-30",
+        "record_session": "2026-09-17",
+        "entitled_shares": 10,
+        "amount_per_share": 1.888834,
+        "estimated": True,
+        "source": "v1 close positions",
+        "ruling": "r",
+    }
+]
 
-    def test_the_spy_waiver_matches_its_declared_entitlement_to_the_cent(self):
-        spy = next(w for w in load_declared_waivers() if w.ticker == "SPY")
-        owed = declared_owed(load_declared_entitlements()[("SPY", "2026-10-30")])
-        assert round(owed.amount_usd * 100) == round(spy.amount_usd * 100)
 
-    def base_entry(self):
-        return {
-            "ticker": "MU",
-            "pay_date": "2026-10-29",
-            "amount_usd": 11.85,
-            "ruling": "r",
-            "ruled_on": "2026-11-09",
-            "evidence": ["IB paper account did not credit"],
-        }
-
-    @pytest.mark.parametrize(
-        ("change", "message"),
-        [
-            ({"evidence": []}, "evidence"),
-            ({"evidence": [""]}, "evidence"),
-            ({"ruling": ""}, "ruling"),
-            ({"amount_usd": 0}, "amount_usd"),
-            ({"amount_usd": True}, "amount_usd"),
-            ({"amount_usd": 11.855}, "whole cents"),
-        ],
-    )
-    def test_a_malformed_waiver_is_refused(self, tmp_path, change, message):
-        path = tmp_path / "w.json"
-        path.write_text(
-            json.dumps({"schema_version": 1, "waivers": [{**self.base_entry(), **change}]})
+class TestTheStoreDeclaration:
+    def test_the_waivers_are_read_from_the_strategy_tree(self, tmp_path):
+        store = LocalStore(tmp_path)
+        seed_declarations(store, waivers=DECLARED_WAIVERS)
+        assert load_declared_waivers(store) == (
+            DividendWaiver(
+                "MU", "2026-10-29", 11.85, "r", "2026-11-09", ("IB paper account did not credit",)
+            ),
+            DividendWaiver(
+                "SPY", "2026-10-30", 18.89, "r", "2026-11-09", ("IB paper account did not credit",)
+            ),
         )
-        with pytest.raises(DeclaredEntitlementError, match=message):
-            load_declared_waivers(path)
 
-    @pytest.mark.parametrize(
-        ("document", "message"),
-        [
-            ([], "not a JSON object"),
-            ({"schema_version": 2, "waivers": []}, "schema_version 1"),
-            ({"schema_version": 1, "waivers": {}}, "not a list"),
-            ({"schema_version": 1, "waivers": ["MU"]}, "not an object"),
-        ],
-    )
-    def test_a_malformed_file_is_refused(self, tmp_path, document, message):
-        path = tmp_path / "w.json"
-        path.write_text(json.dumps(document))
-        with pytest.raises(DeclaredEntitlementError, match=message):
-            load_declared_waivers(path)
-
-    def test_a_duplicate_key_is_refused(self, tmp_path):
-        path = tmp_path / "w.json"
-        entry = self.base_entry()
-        path.write_text(json.dumps({"schema_version": 1, "waivers": [entry, entry]}))
-        with pytest.raises(DeclaredEntitlementError, match="a second waiver"):
-            load_declared_waivers(path)
+    def test_a_declared_entitlement_implies_its_owed_amount(self, tmp_path):
+        store = LocalStore(tmp_path)
+        seed_declarations(store, entitlements=DECLARED_ENTITLEMENTS)
+        owed = declared_owed(load_declared_entitlements(store)[("SPY", "2026-10-30")])
+        assert (owed.amount_usd, owed.estimated) == (18.89, True)
+        assert owed.entitlement_source == "declared: v1 close positions"
 
 
 class TestTheJob:
@@ -210,6 +196,7 @@ class TestTheJob:
 
     def run(self, tmp_path: pathlib.Path, **kwargs):
         store = LocalStore(tmp_path)
+        seed_declarations(store, entitlements=DECLARED_ENTITLEMENTS, waivers=DECLARED_WAIVERS)
         anchor = BrokerStatement("DU1", PREV, {"AAA": 10}, 1_000.0)
         store.put_bytes(
             trader_broker_statement_key(PREV), json.dumps(anchor.to_document()).encode()
@@ -253,7 +240,7 @@ class TestTheJob:
         with pytest.raises(ReconciliationDiscrepancyError, match="corporate_action: MU"):
             self.run(tmp_path, dividend_waivers=())
 
-    def test_the_shipped_waivers_clear_both_and_record_them(self, tmp_path):
+    def test_the_declared_waivers_clear_both_and_record_them(self, tmp_path):
         result, document = self.run(tmp_path)
         assert result.clean
         assert document["dividends_owed"] == []
@@ -262,10 +249,16 @@ class TestTheJob:
             ("SPY", 18.89),
         ]
 
-    def test_a_shipped_waiver_off_by_a_cent_fails_the_run(self, tmp_path):
+    def test_a_declared_waiver_off_by_a_cent_fails_the_run(self, tmp_path):
         wrong = tuple(
             dataclasses.replace(w, amount_usd=11.84) if w.ticker == "MU" else w
-            for w in load_declared_waivers()
+            for w in load_declared_waivers(_seeded(tmp_path / "w"))
         )
         with pytest.raises(DividendWaiverError):
             self.run(tmp_path, dividend_waivers=wrong)
+
+
+def _seeded(root: pathlib.Path) -> LocalStore:
+    store = LocalStore(root)
+    seed_declarations(store, entitlements=DECLARED_ENTITLEMENTS, waivers=DECLARED_WAIVERS)
+    return store

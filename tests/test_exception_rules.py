@@ -153,7 +153,7 @@ def store(tmp_path: pathlib.Path) -> LocalStore:
 
 @pytest.fixture(autouse=True)
 def mu_waiver(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(er, "load_declared_waivers", lambda: (MU_WAIVER,))
+    monkeypatch.setattr(er, "load_declared_waivers", lambda _store: (MU_WAIVER,))
 
 
 def drop(store, key):
@@ -263,13 +263,13 @@ class TestWhenARuleDoesNotClear:
         assert "more than 5 cents" in miss["why"]
 
     def test_no_waiver_and_no_late_credit_leaves_the_dividend(self, store, monkeypatch):
-        monkeypatch.setattr(er, "load_declared_waivers", lambda: ())
+        monkeypatch.setattr(er, "load_declared_waivers", lambda _store: ())
         _, misses = file_clears(store)
         (miss,) = [m for m in misses if m["class"] == "corporate_action"]
         assert "neither waived nor credited" in miss["why"]
 
     def test_a_late_credit_clears_the_dividend(self, store, monkeypatch):
-        monkeypatch.setattr(er, "load_declared_waivers", lambda: ())
+        monkeypatch.setattr(er, "load_declared_waivers", lambda _store: ())
         store.put_bytes(
             "trader/reconciliation/2026-11-10.json",
             json.dumps(rec("2026-11-10", dividend_credits=[MU_OWED])).encode(),

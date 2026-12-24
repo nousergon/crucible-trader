@@ -37,7 +37,6 @@ from crucible_trader import (
     month_end_close,
     month_rebuild,
     performance_statement,
-    reconciliation_job,
 )
 from crucible_trader.broker_statement import BrokerStatement
 from crucible_trader.exception_decision import (
@@ -102,8 +101,6 @@ def store(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> LocalStore
     monkeypatch.setattr(
         ledger, "_panel_closes", lambda _store: lambda _day, names: dict.fromkeys(names, 1.0)
     )
-    # The real fund's declared dividend entitlements are not this synthetic book's.
-    monkeypatch.setattr(reconciliation_job, "load_declared_entitlements", lambda: {})
     return LocalStore(tmp_path)
 
 

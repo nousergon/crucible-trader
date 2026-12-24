@@ -10,7 +10,7 @@ failed the reconcile as `corporate_action_check_incomplete`.
 
 Brian's ruling (2026-10-30, "can't you just back into it?"): DERIVE the
 entitlement rather than ask for it. Each entry in
-:data:`DECLARED_ENTITLEMENTS_PATH` names the shares held at the record session,
+the store's ``dividend_entitlements`` declaration names the shares held at the record session,
 where they were read, and is marked ``estimated``. It is then CROSS-CHECKED by
 the credit itself: the owed amount (shares x amount per share) must agree with
 the cash the broker credits to the cent band, or the credit is an unexplained
@@ -29,11 +29,26 @@ out of :data:`OWED_LOOKBACK_DAYS`. Measured 2026-11-09: IB's paper account
 credited neither MU's 2026-10-29 dividend (11.85, 79 shares held at the
 2026-10-13 record session) nor SPY's 2026-10-30 one (18.89) -- broker cash
 agreed with fills and interest alone on every session from each pay date to
-2026-11-09. Each entry in :data:`DECLARED_WAIVERS_PATH` names one owed dividend
+2026-11-09. Each entry in the store's ``dividend_waivers`` declaration names one owed dividend
 by ticker, pay date and EXACT amount, with the ruling, its date and the
 evidence. A waiver takes the dividend out of the owed list and the reconciler
 records it as ``dividends_waived`` (:class:`~crucible_trader.reconciliation.DividendWaiver`);
 an amount off by a cent is refused, and a dividend nobody waived still fails.
+
+**Declared early credits.** IB's paper account has credited a dividend weeks
+BEFORE its pay date, as cash the ledger could not explain until a reviewer
+cleared it to dividend income. On the pay date the scan lists the dividend
+again. Each entry in the store's ``early_dividend_credits`` declaration names
+one such dividend by ticker, pay date and EXACT amount;
+:func:`without_early_credits` takes it out of that day's corporate actions, so
+neither the reconciler nor the ledger expects the cash or books the income a
+second time. The reconciliation records it as
+``dividends_credited_early``.
+
+The three declarations name tickers, exact amounts and rulings, so they live
+in the private strategy tree and are read from the store
+(:mod:`crucible.ledger_declarations`, which also checks them before they are
+published); none ships in this package.
 
 The ledger books nothing for a waiver: a dividend's receivable is booked on its
 pay date, and both waived pay dates precede the paper ledger's 2026-11-03
@@ -43,17 +58,28 @@ receivable IS on the ledger needs a write-off entry first.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
-import json
 import re
 from collections.abc import Mapping
-from pathlib import Path
 from typing import cast
 
-from crucible_trader.reconciliation import DividendWaiver, OwedDividend
+from crucible.ledger_declarations import DeclaredEarlyCredit as EarlyCredit
+from crucible.ledger_declarations import (
+    DeclaredEntitlement,
+    LedgerDeclarationError,
+    read_early_credits,
+    read_entitlements,
+    read_waivers,
+)
+from crucible.store import Store
 
-DECLARED_ENTITLEMENTS_PATH = Path(__file__).parent / "declared_dividend_entitlements.json"
-DECLARED_WAIVERS_PATH = Path(__file__).parent / "declared_dividend_waivers.json"
+from crucible_trader.reconciliation import (
+    CorporateAction,
+    CorporateActionSet,
+    DividendWaiver,
+    OwedDividend,
+)
 
 #: The first session whose stored result is read for owed dividends. Results
 #: before it predate the corporate-action source (every instrument was
@@ -72,113 +98,82 @@ _LEGACY_UNPAID = re.compile(
 )
 
 
-class DeclaredEntitlementError(ValueError):
-    """The declared-entitlements file cannot be read. Raised, never skipped."""
-
-
-def load_declared_entitlements(
-    path: Path = DECLARED_ENTITLEMENTS_PATH,
-) -> dict[tuple[str, str], dict[str, object]]:
+def load_declared_entitlements(store: Store) -> dict[tuple[str, str], DeclaredEntitlement]:
     """The declared entitlements keyed by ``(ticker, pay_date)``."""
-    document = cast("object", json.loads(path.read_text(encoding="utf-8")))
-    if not isinstance(document, dict):
-        raise DeclaredEntitlementError(f"{path.name}: not a JSON object")
-    top = cast("dict[str, object]", document)
-    if top.get("schema_version") != 1:
-        raise DeclaredEntitlementError(f"{path.name}: not a schema_version 1 document")
-    entries = top.get("entitlements")
-    if not isinstance(entries, list):
-        raise DeclaredEntitlementError(f"{path.name}: `entitlements` is not a list")
-    declared: dict[tuple[str, str], dict[str, object]] = {}
-    for index, raw in enumerate(cast("list[object]", entries)):
-        where = f"{path.name} entitlements[{index}]"
-        if not isinstance(raw, dict):
-            raise DeclaredEntitlementError(f"{where}: not an object")
-        entry = cast("dict[str, object]", raw)
-        for field in ("ticker", "pay_date", "record_session", "source", "ruling"):
-            value = entry.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise DeclaredEntitlementError(f"{where}: `{field}` must be a non-empty string")
-        shares, per_share = entry.get("entitled_shares"), entry.get("amount_per_share")
-        if isinstance(shares, bool) or not isinstance(shares, int) or shares < 0:
-            raise DeclaredEntitlementError(f"{where}: `entitled_shares` must be a whole count")
-        if isinstance(per_share, bool) or not isinstance(per_share, int | float) or per_share <= 0:
-            raise DeclaredEntitlementError(f"{where}: `amount_per_share` must be positive")
-        if entry.get("estimated") is not True:
-            raise DeclaredEntitlementError(
-                f"{where}: a declared entitlement is derived, so `estimated` must be true"
-            )
-        dt.date.fromisoformat(str(entry["pay_date"]))
-        dt.date.fromisoformat(str(entry["record_session"]))
-        key = (str(entry["ticker"]), str(entry["pay_date"]))
-        if key in declared:
-            raise DeclaredEntitlementError(f"{where}: a second entitlement for {key}")
-        declared[key] = entry
-    return declared
+    return {entry.dividend: entry for entry in read_entitlements(store)}
 
 
-def load_declared_waivers(path: Path = DECLARED_WAIVERS_PATH) -> tuple[DividendWaiver, ...]:
-    """The declared dividend waivers. A malformed file is raised, never skipped."""
-    document = cast("object", json.loads(path.read_text(encoding="utf-8")))
-    if not isinstance(document, dict):
-        raise DeclaredEntitlementError(f"{path.name}: not a JSON object")
-    top = cast("dict[str, object]", document)
-    if top.get("schema_version") != 1:
-        raise DeclaredEntitlementError(f"{path.name}: not a schema_version 1 document")
-    entries = top.get("waivers")
-    if not isinstance(entries, list):
-        raise DeclaredEntitlementError(f"{path.name}: `waivers` is not a list")
-    waivers: list[DividendWaiver] = []
-    seen: set[tuple[str, str]] = set()
-    for index, raw in enumerate(cast("list[object]", entries)):
-        where = f"{path.name} waivers[{index}]"
-        if not isinstance(raw, dict):
-            raise DeclaredEntitlementError(f"{where}: not an object")
-        entry = cast("dict[str, object]", raw)
-        for field in ("ticker", "pay_date", "ruling", "ruled_on"):
-            value = entry.get(field)
-            if not isinstance(value, str) or not value.strip():
-                raise DeclaredEntitlementError(f"{where}: `{field}` must be a non-empty string")
-        amount = entry.get("amount_usd")
-        if isinstance(amount, bool) or not isinstance(amount, int | float) or amount <= 0:
-            raise DeclaredEntitlementError(f"{where}: `amount_usd` must be positive")
-        if abs(amount * 100 - round(amount * 100)) > 1e-6:
-            raise DeclaredEntitlementError(f"{where}: `amount_usd` must be whole cents")
-        evidence = entry.get("evidence")
-        if (
-            not isinstance(evidence, list)
-            or not evidence
-            or not all(isinstance(e, str) and e.strip() for e in cast("list[object]", evidence))
-        ):
-            raise DeclaredEntitlementError(
-                f"{where}: `evidence` must be a non-empty list of non-empty strings"
-            )
-        dt.date.fromisoformat(str(entry["pay_date"]))
-        dt.date.fromisoformat(str(entry["ruled_on"]))
-        waiver = DividendWaiver(
-            ticker=str(entry["ticker"]),
-            pay_date=str(entry["pay_date"]),
-            amount_usd=float(amount),
-            ruling=str(entry["ruling"]),
-            ruled_on=str(entry["ruled_on"]),
-            evidence=tuple(cast("list[str]", evidence)),
+def load_declared_waivers(store: Store) -> tuple[DividendWaiver, ...]:
+    """The declared dividend waivers. A malformed document is raised, never skipped."""
+    return tuple(
+        DividendWaiver(
+            ticker=w.ticker,
+            pay_date=w.pay_date,
+            amount_usd=w.amount_usd,
+            ruling=w.ruling,
+            ruled_on=w.ruled_on,
+            evidence=w.evidence,
         )
-        if waiver.key in seen:
-            raise DeclaredEntitlementError(f"{where}: a second waiver for {waiver.key}")
-        seen.add(waiver.key)
-        waivers.append(waiver)
-    return tuple(waivers)
+        for w in read_waivers(store)
+    )
 
 
-def declared_owed(entry: Mapping[str, object]) -> OwedDividend:
+def load_declared_early_credits(store: Store) -> tuple[EarlyCredit, ...]:
+    """The declared early credits. A malformed document is raised, never skipped."""
+    return read_early_credits(store)
+
+
+def early_credit_document(credit: EarlyCredit) -> dict[str, object]:
+    """The row the day's reconciliation records for a credit it removed."""
+    return {
+        "ticker": credit.ticker,
+        "pay_date": credit.pay_date,
+        "amount_usd": credit.amount_usd,
+        "credited_on": credit.credited_on,
+        "ruling": credit.ruling,
+    }
+
+
+def without_early_credits(
+    actions: CorporateActionSet, *, day: str, early: tuple[EarlyCredit, ...]
+) -> tuple[CorporateActionSet, tuple[EarlyCredit, ...]]:
+    """``actions`` less each pay-date dividend the broker already credited early.
+
+    Matched by ticker, pay date (today) and the EXACT amount the action implies;
+    an amount off by more than a cent is refused
+    (:class:`~crucible.ledger_declarations.LedgerDeclarationError`), because a
+    declaration covers one known dividend, never whatever pays under its key.
+    The ticker stays resolved: its dividend is settled, not unknown.
+    Returns the set to reconcile and book, and the credits it removed, which the
+    day's reconciliation document records so nothing is dropped unseen.
+    """
+    due = {c.ticker: c for c in early if c.pay_date == day}
+    if not due:
+        return actions, ()
+    kept: list[CorporateAction] = []
+    removed: list[EarlyCredit] = []
+    for action in actions.actions:
+        credit = due.get(action.ticker)
+        if credit is None or action.kind != "cash_dividend":
+            kept.append(action)
+            continue
+        implied = round((action.amount_per_share or 0.0) * (action.entitled_shares or 0), 2)
+        if abs(implied - credit.amount_usd) > 0.01:
+            raise LedgerDeclarationError(
+                f"early credit {credit.dividend} declares {credit.amount_usd:.2f} but the "
+                f"{action.ticker} dividend paying today implies {implied:.2f}"
+            )
+        removed.append(credit)
+    return dataclasses.replace(actions, actions=tuple(kept)), tuple(removed)
+
+
+def declared_owed(entry: DeclaredEntitlement) -> OwedDividend:
     """The owed amount a declared entitlement implies, marked estimated."""
-    shares = cast("int", entry["entitled_shares"])
-    per_share = cast("float", entry["amount_per_share"])
     return OwedDividend(
-        ticker=str(entry["ticker"]),
-        pay_date=str(entry["pay_date"]),
-        amount_usd=round(shares * per_share, 2),
-        entitlement_source=f"declared: {entry['source']}",
+        ticker=entry.ticker,
+        pay_date=entry.pay_date,
+        amount_usd=round(entry.entitled_shares * entry.amount_per_share, 2),
+        entitlement_source=f"declared: {entry.source}",
         estimated=True,
     )
 
@@ -207,7 +202,7 @@ def owed_dividends(
     results: Mapping[str, Mapping[str, object]],
     *,
     today: str,
-    declared: Mapping[tuple[str, str], Mapping[str, object]],
+    declared: Mapping[tuple[str, str], DeclaredEntitlement],
 ) -> tuple[OwedDividend, ...]:
     """Dividends still owed by the broker before ``today``.
 

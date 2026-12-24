@@ -115,9 +115,13 @@ from crucible_trader.broker_statement import (
 )
 from crucible_trader.dividend_entitlements import (
     OWED_BOOTSTRAP_FROM,
+    EarlyCredit,
+    early_credit_document,
+    load_declared_early_credits,
     load_declared_entitlements,
     load_declared_waivers,
     owed_dividends,
+    without_early_credits,
 )
 from crucible_trader.exception_decision import (
     RULE_CLEARS_PREFIX,
@@ -443,6 +447,7 @@ def reconcile_cycle(
     reconciler: Reconciler = reconcile,
     order_records: tuple[Sequence[BrokerOrder], Sequence[BrokerExecution]] | None = None,
     dividend_waivers: Sequence[DividendWaiver] | None = None,
+    early_credits: Sequence[EarlyCredit] | None = None,
 ) -> ReconciliationResult:
     """The job body. See the module docstring for the order and the raises.
 
@@ -450,8 +455,10 @@ def reconcile_cycle(
     :data:`CorporateActionProvider` asked for it once the statements are read.
     ``order_records`` is the broker's orders and executions
     (:func:`~crucible_trader.order_intent_reconciliation.broker_records_from_client`);
-    when given, step 5a runs. ``dividend_waivers`` defaults to the declared file
-    (:func:`~crucible_trader.dividend_entitlements.load_declared_waivers`).
+    when given, step 5a runs. ``dividend_waivers`` defaults to the store's declaration
+    (:func:`~crucible_trader.dividend_entitlements.load_declared_waivers`), and
+    ``early_credits`` likewise
+    (:func:`~crucible_trader.dividend_entitlements.load_declared_early_credits`).
     """
     if ctx.run_mode != "replay":
         apply_waiting_statements(ctx, now=dt.datetime.now(dt.UTC))
@@ -469,12 +476,22 @@ def reconcile_cycle(
             | frozenset(f.ticker for f in fills)
         )
         corporate_actions = corporate_actions(ctx, day, universe)
+    # A dividend the broker credited before its pay date is not expected again
+    # on the pay date (the store's early_dividend_credits declaration). Removed here, so
+    # the reconciler and the ledger (step 5d) read the same set.
+    corporate_actions, credited_early = without_early_credits(
+        corporate_actions,
+        day=day,
+        early=tuple(
+            load_declared_early_credits(ctx.store) if early_credits is None else early_credits
+        ),
+    )
 
     documents: dict[str, dict[str, object]] = {}
     for prior_day, (key, payload) in stored_results(ctx.store, day).items():
         ctx.record_input(key, payload, RECONCILIATION_SCHEMA_VERSION)
         documents[prior_day] = json.loads(payload.decode("utf-8"))
-    owed = owed_dividends(documents, today=day, declared=load_declared_entitlements())
+    owed = owed_dividends(documents, today=day, declared=load_declared_entitlements(ctx.store))
     ledger_positions, ledger_source = ledger_leg(ctx.store, day, broker.account)
 
     inputs = ReconciliationInputs(
@@ -490,7 +507,7 @@ def reconcile_cycle(
         ledger_positions=ledger_positions,
         ledger_source=ledger_source,
         dividend_waivers=tuple(
-            load_declared_waivers() if dividend_waivers is None else dividend_waivers
+            load_declared_waivers(ctx.store) if dividend_waivers is None else dividend_waivers
         ),
     )
     result = reconciler(inputs)
@@ -505,6 +522,7 @@ def reconcile_cycle(
         **result.to_document(),
         "control_arm": verdict.to_document(),
         "void": not verdict.passed,
+        "dividends_credited_early": [early_credit_document(c) for c in credited_early],
     }
     ctx.record_output(
         trader_reconciliation_key(day),

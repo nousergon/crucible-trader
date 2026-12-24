@@ -49,7 +49,12 @@ from collections.abc import Mapping, Sequence
 from typing import Protocol, cast
 
 from crucible.calendar import is_trading_day
-from crucible.keys import trader_broker_statement_key, trader_reconciliation_key
+from crucible.keys import (
+    strategy_ledger_key,
+    trader_broker_statement_key,
+    trader_reconciliation_key,
+)
+from crucible.ledger_declarations import DIVIDEND_WAIVERS
 from crucible.store import Store, open_store, read_only
 
 from crucible_trader.dividend_entitlements import load_declared_waivers
@@ -93,7 +98,7 @@ TOLERANCE_CENTS = 5
 R4_LIMIT_TRADING_DAYS = 5
 
 #: Where R2's waivers are declared, cited as the waiver's evidence.
-WAIVERS_FILE = "crucible_trader/declared_dividend_waivers.json"
+WAIVERS_FILE = strategy_ledger_key(DIVIDEND_WAIVERS)
 
 #: The reconciler's wording for a split the broker has not applied
 #: (`reconciliation.reconcile`, the same-day split branch).
@@ -156,7 +161,7 @@ RULES: tuple[Rule, ...] = (
         SOURCE_BROKER_RECONCILIATION,
         "corporate_action",
         "A declared dividend was paid later than its pay date, or Brian waived it in "
-        "declared_dividend_waivers.json.",
+        "the dividend waivers declaration.",
         **_APPROVAL,
     ),
     Rule(
@@ -618,7 +623,7 @@ def file_rule_clears(
         records=StoreRecords(store),
         as_of=as_of,
         now=now,
-        waivers=load_declared_waivers(),
+        waivers=load_declared_waivers(store),
     )
     if not carried and not new:
         return key, None, misses

@@ -328,3 +328,40 @@ def _trade_alert_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     from crucible_trader.box import trade_alert
 
     monkeypatch.setattr(trade_alert, "STATE_DIR", tmp_path / "trade-alert-state")
+
+
+@pytest.fixture(autouse=True)
+def _published_ledger_declarations(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A test store without the ledger declarations reads as published and empty.
+
+    The reconcile refuses a store that lacks them (`crucible.ledger_declarations`:
+    an absent declaration is unknown, never "none"). Most tests build a store for
+    something else entirely, so here an absent declaration reads as an empty one.
+    A test of the refusal itself is marked `ledger_strict` and gets the real reader.
+    """
+    if request.node.get_closest_marker("ledger_strict"):
+        return
+    from crucible.keys import strategy_ledger_key
+    from crucible.ledger_declarations import (
+        DIVIDEND_ENTITLEMENTS,
+        DIVIDEND_WAIVERS,
+        EARLY_DIVIDEND_CREDITS,
+    )
+    from crucible.store import Store
+
+    from crucible_trader import dividend_entitlements as de
+
+    def lenient(name: str, read: Callable[[Store], tuple[object, ...]]):
+        def reader(store: Store) -> tuple[object, ...]:
+            return read(store) if store.exists(strategy_ledger_key(name)) else ()
+
+        return reader
+
+    for name, attr in (
+        (DIVIDEND_ENTITLEMENTS, "read_entitlements"),
+        (DIVIDEND_WAIVERS, "read_waivers"),
+        (EARLY_DIVIDEND_CREDITS, "read_early_credits"),
+    ):
+        monkeypatch.setattr(de, attr, lenient(name, getattr(de, attr)))
