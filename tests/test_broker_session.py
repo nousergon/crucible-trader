@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from crucible_trader.broker_session import (
     retired_build_in_ibc_log,
     wait_for_port,
 )
+from crucible_trader.ib_desupport import IB_WARNING_DESUPPORT, UPGRADE_STEP
 
 ADDRESS = GatewayAddress("127.0.0.1", 4002, 7)
 ENV = {
@@ -335,7 +337,7 @@ class TestRetiredBuild:
         message = _closed_port_error(tmp_path, uptime_s=LONG_UPTIME_S)
         assert message.startswith(SESSION_UNAVAILABLE_PREFIX)
         assert RETIRED_BUILD_STEP in message
-        assert "upgrade-ibgateway.sh" in message and "re-authenticate" not in message
+        assert UPGRADE_STEP in message and "re-authenticate" not in message
 
     def test_a_retired_build_on_a_fresh_box_is_not_read_as_a_boot_race(self, tmp_path) -> None:
         _ibc_log(tmp_path, "ibc.txt", RETIRED_DIALOG, 2_000.0)
@@ -720,3 +722,84 @@ class TestLoginStillCompleting:
         client, clock, _ = _connect_timed(ib, uptime_s=FRESH_UPTIME_S)
         assert client is ib
         assert (ib.attempts, ib.disconnected, clock.sleeps) == (1, 0, [])
+
+
+# --- IB warning 2172 on the trader's own session (alpha-engine-config-I16368) ---
+
+WARNING_2172 = "API version will be desupported on 20261215. Please upgrade."
+
+
+class DesupportIB(FakeIB):
+    """A gateway that emits IB warning 2172 during the connect handshake."""
+
+    def __init__(self, *, drops: bool = False) -> None:
+        super().__init__()
+        self.errorEvent = _Event()
+        self.drops = drops
+        self.events: list[str] = []
+
+    def connect(self, host, port, clientId, timeout, readonly):  # noqa: N803 - SDK spelling
+        self.errorEvent.emit(-1, IB_WARNING_DESUPPORT, WARNING_2172)
+        self.events.append("connect returned")
+        if self.drops:
+            raise ConnectionError(SOCKET_BROKEN)
+        super().connect(host, port, clientId, timeout, readonly)
+
+
+class TestDesupportWarning:
+    def _launch(self, ib: DesupportIB, texts: list[str]):
+        def launch(text: str) -> None:
+            # Launched after the SDK connect returned, never inside its callback.
+            assert ib.events == ["connect returned"]
+            texts.append(text)
+
+        return launch
+
+    def test_the_trader_session_launches_the_2172_report_after_the_connect(
+        self, monkeypatch
+    ) -> None:
+        import crucible_trader.ib_desupport as desupport
+
+        ib, texts = DesupportIB(), []
+        monkeypatch.setattr(desupport, "_launch_replay", self._launch(ib, texts))
+        clock = FakeMonotonic()
+        client = connect(
+            ADDRESS,
+            readonly=True,
+            sdk_loader=FakeSdk(ib),
+            probe=Port(0),
+            uptime=Uptime(LONG_UPTIME_S),
+            sleep=clock.sleep,
+            monotonic=clock,
+        )
+        assert client is ib and ib.errorEvent.handlers == []
+        assert texts == [WARNING_2172]
+
+    def test_an_explicit_launch_gets_the_report_even_when_the_connect_fails(self) -> None:
+        ib, texts = DesupportIB(drops=True), []
+        clock = FakeMonotonic()
+        with pytest.raises(BrokerSessionUnavailableError):
+            connect(
+                ADDRESS,
+                readonly=True,
+                sdk_loader=FakeSdk(ib),
+                probe=Port(0),
+                uptime=Uptime(LONG_UPTIME_S),
+                sleep=clock.sleep,
+                monotonic=clock,
+                desupport_launch=self._launch(ib, texts),
+            )
+        assert texts == [WARNING_2172] and ib.errorEvent.handlers == []
+
+    def test_the_order_path_does_not_import_krepis_or_the_box_senders(self) -> None:
+        """The broker session (the order router, the kill switch) loads no alert
+        sender until a 2172 report is due, and then only in the replay child."""
+        code = (
+            "import sys, crucible_trader.broker_session; "
+            "print(sorted(m for m in sys.modules "
+            "if m.split('.')[0] == 'krepis' or m == 'crucible_trader.box.notify'))"
+        )
+        done = subprocess.run(  # noqa: S603 -- our own interpreter
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=True
+        )
+        assert done.stdout.strip() == "[]"
