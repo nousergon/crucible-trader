@@ -30,6 +30,7 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FLOW_DOCTOR_TELEGRAM_THREAD_TRADES", str(TRADES))
     monkeypatch.setenv("FLOW_DOCTOR_TELEGRAM_THREAD_OPS_HEALTH", str(OPS))
     monkeypatch.setattr(notify, "_REROUTE_REPORTED", set())
+    monkeypatch.setattr(notify, "get_secret", lambda _name, **_kw: None)
 
 
 def _transport(monkeypatch: pytest.MonkeyPatch, refuse: set[int | None] = frozenset()) -> Sent:  # type: ignore[assignment]
@@ -230,6 +231,26 @@ def test_the_topic_name_without_flow_doctor_wins_over_the_old_one(
     monkeypatch.setenv("TELEGRAM_TOPIC_OPS_HEALTH", "  ")
     assert notify._topic_thread_id("info") == 33  # pyright: ignore[reportPrivateUsage]
     assert notify._topic_thread_id("warning") == OPS  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_topic_no_variable_names_comes_from_the_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The box units set no topic variable: the store holds the ids under the
+    executor's name, as it holds the bot token."""
+    monkeypatch.delenv("FLOW_DOCTOR_TELEGRAM_THREAD_TRADES")
+    asked: list[tuple[str, dict[str, object]]] = []
+
+    def store(name: str, **kw: object) -> str | None:
+        asked.append((name, kw))
+        return "44" if name == "FLOW_DOCTOR_TELEGRAM_THREAD_TRADES" else None
+
+    monkeypatch.setattr(notify, "get_secret", store)
+    assert notify._topic_thread_id("info") == 44  # pyright: ignore[reportPrivateUsage]
+    assert asked == [("FLOW_DOCTOR_TELEGRAM_THREAD_TRADES", {"required": False})]
+    # A variable that is set is never overridden by the store.
+    assert notify._topic_thread_id("warning") == OPS  # pyright: ignore[reportPrivateUsage]
+    assert len(asked) == 1
 
 
 def test_no_flow_doctor_import_and_no_new_secret_names() -> None:
