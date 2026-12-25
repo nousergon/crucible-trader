@@ -44,7 +44,8 @@ dependencies = [
     # Moved 4de391a -> 9602102: that sha pins krepis 0.59.159, whose send_message
     # takes explicit severity and source for the alert event (crucible-PR597).
     # Moved 9602102 -> 78d60d2 (stance caps, crucible-PR602), which descends from it.
-    "crucible @ git+https://github.com/nousergon/crucible@78d60d204e98bb1149fff7818a8b30efc3714433",
+    # Moved 78d60d2 -> 3969987 (the trader's ledger declarations, crucible-PR618), which descends from it.
+    "crucible @ git+https://github.com/nousergon/crucible@396998764bbec7a63052df1da2d52d4ef263b768",
     # Reads the release wheel's `Requires-Dist` and compares it with this
     # lock's pins (`crucible_trader.release_env`). Already in the lock through
     # crucible; declared because this package imports it directly.
@@ -123,6 +124,9 @@ ignore = ["ANN401"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "ledger_strict: read the ledger declarations with the real reader, which refuses an absent one",
+]
 
 [tool.coverage.run]
 # `repository-baseline-policy` §4.2 C1: the denominator is the WHOLE source

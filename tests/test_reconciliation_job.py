@@ -114,7 +114,8 @@ class TestCleanCycle:
         assert document["void"] is False and document["control_arm"]["passed"] is True
         for metric in ctx.metrics:
             MetricRecordRow.model_validate(metric)  # the harness's own row contract
-        assert {m["status"] for m in ctx.metrics} == {"OK"}
+        # The fixture's book opened that day, so its P&L is unreported.
+        assert {m["status"] for m in ctx.metrics} == {"OK", "UNREPORTED"}
 
     def test_tomorrow_anchors_on_todays_statement(self, store):
         put_anchor(store)
@@ -157,7 +158,7 @@ class TestFailures:
         ]
         for metric in ctx.metrics:
             MetricRecordRow.model_validate(metric)
-        assert {m["status"] for m in ctx.metrics} == {"FAIL", "OK", "WATCH"}
+        assert {m["status"] for m in ctx.metrics} == {"FAIL", "OK", "WATCH", "UNREPORTED"}
 
     def test_first_ever_run_without_genesis_fails_no_anchor(self, store):
         with pytest.raises(ReconciliationDiscrepancyError, match="no_anchor"):

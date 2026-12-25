@@ -15,10 +15,25 @@ ledgers to review are important pieces of this project". The console's
   what broke today (with its exception ids) and what is still in suspense
   from an earlier day (with the gap entry and its exception ids).
 
+And one object:
+
+* ``pnl_today`` -- the day's P&L, from the previous journal day's close to
+  this one: realised (IB's figure), the change in unrealised at settled closes,
+  commissions, interest, dividends, suspense, adjustments, declared flows and
+  any other account, which sum to the change in the LEDGER's own NAV (cash,
+  receivables, accrued interest and shares at settled closes) to the cent. A
+  day whose figures cannot be known -- the book opened that day, a held name
+  has no settled close, or a ledger check other than an aging gap failed --
+  is ``status: unknown`` with the reason and no figures, never zeros. It reads
+  no IB NetLiquidation (`crucible_trader.broker_statement` excludes it on
+  purpose) and adds no bound: it is a report, not a check.
+
 **Derived, never of record.** Every balance is a replay of the stored
 journals through :class:`crucible_trader.ledger.Ledger` (the one balance
 engine) and every tie-out figure is read from the day's reconciliation view;
-nothing is computed that the ledger does not already hold. So the documents
+nothing is computed that the ledger does not already hold, except the settled
+closes ``pnl_today`` values shares at (the price panel the month-end close
+reads, Rule 7). So the documents
 are written with a plain ``put_bytes``, not ``record_output``: they are not
 books records, step 5h does not WORM-lock them, and a later run rewrites them.
 
@@ -30,24 +45,42 @@ backfills every earlier journal day that has no views document yet.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 from collections.abc import Mapping, Sequence
 from typing import cast
 
+from crucible.calendar import is_trading_day
 from crucible.keys import trader_broker_statement_key, trader_reconciliation_key
 from crucible.store import Store
 
 from crucible_trader.exception_record import EXCEPTIONS_PREFIX
 from crucible_trader.ledger import (
+    CASH,
+    CASH_ROUNDING,
+    COMMISSIONS,
+    DECLARED_FLOWS,
+    DIVIDEND_INCOME,
+    INTEREST_FIRST_RECORDED,
+    INTEREST_INCOME,
+    INTEREST_RECEIVABLE,
     LEDGER_RECONCILIATION_PREFIX,
     PAPER_FUND_TENANT,
+    REALIZED_GAINS,
+    RECEIVABLE,
+    RECONCILIATION_ADJUSTMENTS,
+    SECURITIES,
+    SUSPENSE_CASH,
+    SUSPENSE_POSITION,
     Entry,
     Ledger,
     journal_key,
+    ledger_from,
     ledger_reconciliation_key,
     load_journals,
 )
+from crucible_trader.month_end_close import CloseSource, market_value_cents, panel_close_source
 from crucible_trader.order_intent_reconciliation import order_intent_reconciliation_key
 
 log = logging.getLogger(__name__)
@@ -282,6 +315,119 @@ def _tieout(
     return rows
 
 
+#: The P&L lines, each the credit (gain positive) of the accounts it names.
+#: ``unrealised_change_cents`` and ``other_cents`` are computed, not listed.
+_PNL_LINES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("realised_cents", (REALIZED_GAINS,)),
+    ("commissions_cents", (COMMISSIONS,)),
+    ("interest_cents", (INTEREST_INCOME, INTEREST_FIRST_RECORDED)),
+    ("dividends_cents", (DIVIDEND_INCOME,)),
+    ("suspense_cents", (SUSPENSE_CASH, SUSPENSE_POSITION)),
+    ("adjustments_cents", (RECONCILIATION_ADJUSTMENTS, CASH_ROUNDING)),
+    ("declared_cash_flows_cents", (DECLARED_FLOWS,)),
+)
+#: The ledger's NAV: what these accounts hold, shares valued at settled closes.
+_NAV_ACCOUNTS = (CASH, RECEIVABLE, INTEREST_RECEIVABLE, SECURITIES)
+
+
+def _matches(account: str, names: tuple[str, ...]) -> bool:
+    """``names`` ending in ``:`` are per-instrument prefixes; others exact."""
+    return any(account.startswith(n) if n.endswith(":") else account == n for n in names)
+
+
+def _holdings(ledger: Ledger, tenant: str, accounts: Sequence[str]) -> dict[str, int]:
+    held: dict[str, int] = {}
+    for account in accounts:
+        for ticker, shares in ledger.positions(tenant, account).items():
+            held[ticker] = held.get(ticker, 0) + shares
+    return held
+
+
+def _nav_before_shares(ledger: Ledger, tenant: str, accounts: Sequence[str]) -> int:
+    """The ledger's NAV less its shares: cash, dividends and interest receivable."""
+    return sum(
+        ledger.cents(tenant, a, CASH)
+        + sum(ledger.balances(tenant, a, RECEIVABLE).values())
+        + ledger.cents(tenant, a, INTEREST_RECEIVABLE)
+        for a in accounts
+    )
+
+
+def _unknown(span: Mapping[str, object], reason: str) -> dict[str, object]:
+    return {"status": "unknown", "reason": reason, **span}
+
+
+def _pnl_today(
+    journals: Mapping[str, Sequence[Entry]],
+    reconciliation: Mapping[str, object],
+    *,
+    tenant: str,
+    day: str,
+    closes: CloseSource | None,
+) -> dict[str, object]:
+    """``pnl_today`` of the views document (module docstring)."""
+    previous = max((d for d in journals if d < day), default=None)
+    span: dict[str, object] = {"from_trading_day": previous, "to_trading_day": day}
+    if previous is None:
+        return _unknown(span, "the book opened on this day: there is no earlier close")
+    checks = cast("Mapping[str, object]", reconciliation.get("checks") or {})
+    failed = sorted(
+        {
+            str(b.get("check"))
+            for b in _rows(checks.get("breaks"))
+            if b.get("check") != "break_aging"
+        }
+    )
+    if failed:
+        return _unknown(span, f"the ledger checks failed on this day: {', '.join(failed)}")
+    if closes is None:
+        return _unknown(span, "no settled closes were available")
+    before = ledger_from({d: v for d, v in journals.items() if d <= previous})
+    after = ledger_from({d: v for d, v in journals.items() if d <= day})
+    accounts = sorted({e.account for d in journals if d <= day for e in journals[d]})
+    market: dict[str, int] = {}
+    for when, ledger in ((previous, before), (day, after)):
+        held = _holdings(ledger, tenant, accounts)
+        marks = dict(closes(when, sorted(held))) if held else {}
+        missing = sorted(t for t in held if t not in marks)
+        if missing:
+            return _unknown(span, f"no settled close on {when} for {', '.join(missing)}")
+        market[when] = market_value_cents(held, marks)
+    lines = dict.fromkeys([name for name, _ in _PNL_LINES], 0)
+    other: dict[str, int] = {}
+    securities_cents = 0
+    for entry in journals[day]:
+        for p in entry.postings:
+            line = next((name for name, names in _PNL_LINES if _matches(p.account, names)), None)
+            if line is not None:
+                lines[line] -= p.amount_cents
+            elif p.account.startswith(SECURITIES):
+                securities_cents += p.amount_cents
+            elif not _matches(p.account, _NAV_ACCOUNTS):
+                other[p.account] = other.get(p.account, 0) - p.amount_cents
+    nav_before = _nav_before_shares(before, tenant, accounts) + market[previous]
+    nav_after = _nav_before_shares(after, tenant, accounts) + market[day]
+    pnl = {
+        **lines,
+        # The market's move on the shares held, at IB's cost for any sold:
+        # shares valued at closes, less the consideration the day booked.
+        "unrealised_change_cents": market[day] - market[previous] - securities_cents,
+        "other_cents": sum(other.values()),
+    }
+    total = sum(pnl.values())
+    return {
+        "status": "known",
+        **span,
+        **pnl,
+        "other_accounts": dict(sorted(other.items())),
+        "total_cents": total,
+        "nav_start_cents": nav_before,
+        "nav_end_cents": nav_after,
+        "nav_change_cents": nav_after - nav_before,
+        "ties": total == nav_after - nav_before,
+    }
+
+
 def day_views(
     journals: Mapping[str, Sequence[Entry]],
     reconciliation: Mapping[str, object],
@@ -289,12 +435,14 @@ def day_views(
     tenant: str,
     day: str,
     filed: Mapping[str, str] | None = None,
+    closes: CloseSource | None = None,
 ) -> dict[str, object]:
     """The views document of ``tenant`` on ``day``: ``journals`` holds every
     journal of the tenant (days after ``day`` are ignored), ``reconciliation``
-    that day's ledger reconciliation view, and ``filed`` the day each filed
+    that day's ledger reconciliation view, ``filed`` the day each filed
     exception record was filed on, by id (a tie-out row links the first of its
-    ids that has a card)."""
+    ids that has a card), and ``closes`` the settled closes ``pnl_today``
+    values shares at (``None``: it is unknown)."""
     ledger, postings, counts, carries_shares = _replay(journals, tenant, day)
     return {
         "schema_version": LEDGER_VIEWS_SCHEMA_VERSION,
@@ -310,6 +458,7 @@ def day_views(
         "accounts": _accounts(ledger, counts, carries_shares, tenant, day),
         "postings": postings,
         "tieout": _tieout(reconciliation, journals, tenant, day, filed or {}),
+        "pnl_today": _pnl_today(journals, reconciliation, tenant=tenant, day=day, closes=closes),
     }
 
 
@@ -322,6 +471,66 @@ def _filed(store: Store) -> dict[str, str]:
         for record in _rows(cast("Mapping[str, object]", document).get("records")):
             filed.setdefault(str(record.get("exception_id")), day)
     return filed
+
+
+#: The day's P&L row the reconcile records from the views document, read by
+#: `crucible.daily_notice` (which states the same name).
+PNL_TODAY_METRIC = "ledger_pnl_today"
+
+
+def _sessions_skipped(start: str, end: str) -> list[str]:
+    """The NYSE sessions strictly between ``start`` and ``end``."""
+    first, last = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+    days = (first + dt.timedelta(days=n) for n in range(1, (last - first).days))
+    return [d.isoformat() for d in days if is_trading_day(d)]
+
+
+def pnl_today_metric(
+    document: Mapping[str, object] | None, *, day: str, source_path: str, now: str
+) -> dict[str, object]:
+    """``ledger_pnl_today``: the views document's ``pnl_today`` total in
+    dollars. ``OK`` only for a known day whose lines tie to the ledger's NAV;
+    a day the ledger cannot value is ``UNREPORTED`` with its reason and no
+    value, and lines that do not tie are ``FAIL``. A report, not a check: it
+    pages nothing and decides nothing."""
+    pnl = document.get("pnl_today") if document is not None else None
+    row: dict[str, object] = {
+        "name": PNL_TODAY_METRIC,
+        "module": "crucible_trader.ledger_views",
+        "metric_type": "operational",
+        "value": None,
+        "unit": "usd",
+        "n_floor": 0,
+        "source_path": source_path,
+        "last_updated_utc": now,
+    }
+    if not isinstance(pnl, dict):
+        return {**row, "status": "UNREPORTED", "status_reason": f"no views document for {day}"}
+    pnl = cast("dict[str, object]", pnl)
+    total = pnl.get("total_cents")
+    if pnl.get("status") != "known" or not isinstance(total, int) or isinstance(total, bool):
+        reason = str(pnl.get("reason") or "the day's P&L is not known")
+        return {**row, "status": "UNREPORTED", "status_reason": reason}
+    span = f"{pnl.get('from_trading_day')} to {pnl.get('to_trading_day')}"
+    skipped = _sessions_skipped(str(pnl.get("from_trading_day")), str(pnl.get("to_trading_day")))
+    if skipped:
+        # The views block keeps the whole span; the DAILY row does not pass
+        # several sessions' moves off as one day's.
+        return {
+            **row,
+            "status": "UNREPORTED",
+            "status_reason": (
+                f"{span} spans more than one session: no journal for {', '.join(skipped)}"
+            ),
+        }
+    if pnl.get("ties") is not True:
+        return {
+            **row,
+            "value": total / 100,
+            "status": "FAIL",
+            "status_reason": f"{span}: the P&L lines do not tie to the ledger's NAV change",
+        }
+    return {**row, "value": total / 100, "status": "OK", "status_reason": span}
 
 
 def publish_ledger_views(
@@ -339,6 +548,7 @@ def publish_ledger_views(
         except Exception:  # noqa: BLE001 - break-card links are optional; the views are not
             log.warning("exception records unreadable; views publish without card links")
             filed = {}
+        closes = panel_close_source(store)
         written: list[str] = []
         for d in sorted(x for x in journals if x <= day):
             key = ledger_views_key(tenant, d)
@@ -346,7 +556,9 @@ def publish_ledger_views(
             if (d != day and key in present) or not store.exists(view_key):
                 continue
             reconciliation = json.loads(store.get_bytes(view_key).decode("utf-8"))
-            document = day_views(journals, reconciliation, tenant=tenant, day=d, filed=filed)
+            document = day_views(
+                journals, reconciliation, tenant=tenant, day=d, filed=filed, closes=closes
+            )
             store.put_bytes(key, json.dumps(document, indent=2, sort_keys=True).encode("utf-8"))
             written.append(key)
     except Exception:  # noqa: BLE001 - a view must never change what the job decides or pages

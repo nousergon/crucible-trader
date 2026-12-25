@@ -33,6 +33,12 @@ DIFFERS = {"ExecStart", "WorkingDirectory"}
 Unit = dict[tuple[str, str], list[str]]
 
 
+#: Executor lines the trader's units leave out on purpose. FLOW_DOCTOR_ENABLED=1
+#: makes krepis' setup_logging refuse to start without a flow-doctor yaml, which
+#: these modules never pass, so no notice would go out (flow-doctor is retired).
+DROPPED = {("Environment", "FLOW_DOCTOR_ENABLED=1")}
+
+
 def parse(path: Path) -> Unit:
     """Map (section, key) to every value given, in order; comments and blanks dropped."""
     out: Unit = {}
@@ -71,7 +77,9 @@ def test_only_name_exec_and_working_directory_differ(suffix: str) -> None:
     for key in old:
         if key[1] in DIFFERS:
             continue
-        renamed = [v.replace(OLD_PREFIX, NEW_PREFIX) for v in old[key]]
+        renamed = [
+            v.replace(OLD_PREFIX, NEW_PREFIX) for v in old[key] if (key[1], v) not in DROPPED
+        ]
         assert new[key] == renamed, key
 
 

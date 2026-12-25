@@ -7,7 +7,9 @@ that notifier, and the credentials and topic ids come from the same places: the
 bot token and chat id are resolved by :func:`krepis.telegram.send_message`
 (``TELEGRAM_BOT_TOKEN`` / ``TELEGRAM_CHAT_ID``, else the secret store behind
 :func:`krepis.telegram.get_secret`), and the forum topics from the
-``FLOW_DOCTOR_TELEGRAM_THREAD_*`` environment variables. No new secret name.
+``TELEGRAM_TOPIC_*`` environment variables. Until every box environment carries
+those, the executor's older ``FLOW_DOCTOR_TELEGRAM_THREAD_*`` names are read as
+a fallback (flow-doctor is being retired). No new secret name.
 
 **flow-doctor is not a dependency of this package.** The executor notifier
 routed trade alerts and daemon status through flow-doctor and fell back to the
@@ -42,19 +44,27 @@ SESSION_WATCHDOG_SOURCE = "crucible-executor/session-watchdog"
 
 _ET = ZoneInfo("America/New_York")
 
-_TOPIC_ENV_BY_SEVERITY = {
-    "critical": "FLOW_DOCTOR_TELEGRAM_THREAD_CRITICAL",
-    "error": "FLOW_DOCTOR_TELEGRAM_THREAD_OPS_HEALTH",
-    "warning": "FLOW_DOCTOR_TELEGRAM_THREAD_OPS_HEALTH",
-    "info": "FLOW_DOCTOR_TELEGRAM_THREAD_TRADES",
+_TOPIC_BY_SEVERITY = {
+    "critical": "CRITICAL",
+    "error": "OPS_HEALTH",
+    "warning": "OPS_HEALTH",
+    "info": "TRADES",
 }
+#: Each topic's variable, then the executor's older name for the same topic.
+_TOPIC_ENV_PREFIXES = ("TELEGRAM_TOPIC_", "FLOW_DOCTOR_TELEGRAM_THREAD_")
 # One ERROR per process per refusing topic; later re-routes stay WARNING so a
 # broken topic is reported once a day, not once per trade.
 _REROUTE_REPORTED: set[int | None] = set()
 
 
 def _topic_thread_id(severity: str) -> int | None:
-    raw = os.environ.get(_TOPIC_ENV_BY_SEVERITY.get(severity, ""), "")
+    topic = _TOPIC_BY_SEVERITY.get(severity)
+    if topic is None:
+        return None
+    raw = next(
+        (v for prefix in _TOPIC_ENV_PREFIXES if (v := os.environ.get(prefix + topic, "")).strip()),
+        "",
+    )
     try:
         return int(raw) if raw.strip() else None
     except ValueError:

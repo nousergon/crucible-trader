@@ -102,17 +102,21 @@ Each day whose statement records an accrual, the ledger moves
 :data:`INTEREST_RECEIVABLE` to IB's figure: a move away from zero is an
 ``interest_accrual`` entry against :data:`INTEREST_INCOME` (IB's figure is
 negative for debit interest), a move toward zero is an ``interest_settlement``
-entry into cash (IB posting the interest; the posted amount itself has
-no source yet, so any difference from IB's cash is that day's ordinary cash
-gap). The accrual the book OPENED with is opening equity, not income: the first
-time the receivable is booked, the opening statement's accrual is its own
-``interest_accrual`` entry against :data:`OPENING`. When the opening statement
-did not record an accrual (``broker_statement.v1``), how much of the first
-recorded balance predates the opening is a genuine data gap: the balance is
-booked once to :data:`INTEREST_FIRST_RECORDED`, its own account and its own
-line in the close, never folded into the month's interest income. A recorded
-zero is a baseline like any other (a zero entry). A statement that records no
-accrual books nothing; the receivable stands.
+entry into cash (IB posting the interest). The amount settled is the one the
+reconciler measured from cash that day (``cash_components.interest_usd``),
+because IB posts its whole balance and starts the next accrual the same day, so
+the fall alone is short by that new accrual; only when the reconciler found no
+posting inside its band is the fall itself the settlement, and any difference
+from IB's cash is that day's ordinary cash gap. The accrual the book OPENED with
+is opening equity, not income: the first time the receivable is booked, the
+opening statement's accrual is its own ``interest_accrual`` entry against
+:data:`OPENING`. When the opening statement did not record an accrual
+(``broker_statement.v1``), how much of the first recorded balance predates the
+opening is a genuine data gap: the balance is booked once to
+:data:`INTEREST_FIRST_RECORDED`, its own account and its own line in the close,
+never folded into the month's interest income. A recorded zero is a baseline
+like any other (a zero entry). A statement that records no accrual books
+nothing; the receivable stands.
 
 **Failure isolation.** :func:`post_daily_ledger` NEVER raises: the trader's
 reconcile job decides and pages exactly as before; this step rides beside it
@@ -791,6 +795,16 @@ def _book_interest(
         if held < 0 and target > held
         else 0
     )
+    # The fall alone understates a posting: IB posts the WHOLE balance it held
+    # and starts the next period's accrual the same day, so held - target is
+    # short by today's new accrual (2026-12-03: $474.19 posted, $464.94 booked,
+    # a $9.24 cash gap). When the reconciler measured the posting from cash
+    # (``cash_components.interest_usd``, inside its interest band), that amount
+    # is the settlement and the rest of the move is today's accrual.
+    posted = _reconciled_interest_cents(inputs.reconciliation)
+    measured = False
+    if settled > 0 and held > 0 and posted is not None and posted > 0:
+        settled, measured = posted, True
     if settled:
         book(
             "interest_settlement",
@@ -798,7 +812,11 @@ def _book_interest(
             [Posting(CASH, settled), Posting(INTEREST_RECEIVABLE, -settled)],
             source="ib_statement",
             accrued_cents=target,
-            inferred="a move of IB's accrual toward zero is a posting to cash",
+            **(
+                {"measured": "the reconciler's interest posted to cash (cash_components)"}
+                if measured
+                else {"inferred": "a move of IB's accrual toward zero is a posting to cash"}
+            ),
         )
     change = target - held + settled
     if change:
@@ -809,6 +827,22 @@ def _book_interest(
             source="ib_statement",
             accrued_cents=target,
         )
+
+
+def _reconciled_interest_cents(reconciliation: Mapping[str, object]) -> int | None:
+    """The interest the reconciler found posted to cash today, in cents, or ``None``.
+
+    ``cash_components.interest_usd`` is set only when the cash gap lies inside the
+    reconciler's interest band (:func:`crucible_trader.reconciliation._interest_posted`);
+    anything it did not attribute to interest is ``0`` there and books nothing here.
+    """
+    components = reconciliation.get("cash_components")
+    if not isinstance(components, Mapping):
+        return None
+    value = cast("Mapping[str, object]", components).get("interest_usd")
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return to_cents(value)
 
 
 def _realized_today(entries: Sequence[Entry]) -> dict[str, int]:

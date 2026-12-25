@@ -94,7 +94,7 @@ portfolio:
 def recipe_yaml(name: str, *, cost: str = FLAT_COST, registered_at: str = "2026-09-01") -> str:
     return (
         f"slot: s\nname: {name}\nregistered_at: '{registered_at}'\n"
-        f"notes: fixture recipe for {name}\nspec:\n  benchmark: SPY\n{cost}"
+        f"notes: fixture recipe for {name}\nspec:\n  benchmark: BBB\n{cost}"
         "  rules:\n    - rule_id: profit_take\n      params:\n        profit_take_pct: 0.25\n"
     )
 
@@ -145,7 +145,7 @@ def seat_champion(store: LocalStore, slot: str, arm_id: str, **overrides: object
 
 def _panel(days: list[dt.date]) -> pd.DataFrame:
     rows = []
-    for seed, ticker in enumerate([*TICKERS, "SPY"]):
+    for seed, ticker in enumerate([*TICKERS, "BBB"]):
         rng = random.Random(1000 + seed)
         price = 50.0 + 10 * seed
         drift = rng.gauss(0.0004, 0.0008)
@@ -328,3 +328,40 @@ def _trade_alert_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     from crucible_trader.box import trade_alert
 
     monkeypatch.setattr(trade_alert, "STATE_DIR", tmp_path / "trade-alert-state")
+
+
+@pytest.fixture(autouse=True)
+def _published_ledger_declarations(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A test store without the ledger declarations reads as published and empty.
+
+    The reconcile refuses a store that lacks them (`crucible.ledger_declarations`:
+    an absent declaration is unknown, never "none"). Most tests build a store for
+    something else entirely, so here an absent declaration reads as an empty one.
+    A test of the refusal itself is marked `ledger_strict` and gets the real reader.
+    """
+    if request.node.get_closest_marker("ledger_strict"):
+        return
+    from crucible.keys import strategy_ledger_key
+    from crucible.ledger_declarations import (
+        DIVIDEND_ENTITLEMENTS,
+        DIVIDEND_WAIVERS,
+        EARLY_DIVIDEND_CREDITS,
+    )
+    from crucible.store import Store
+
+    from crucible_trader import dividend_entitlements as de
+
+    def lenient(name: str, read: Callable[[Store], tuple[object, ...]]):
+        def reader(store: Store) -> tuple[object, ...]:
+            return read(store) if store.exists(strategy_ledger_key(name)) else ()
+
+        return reader
+
+    for name, attr in (
+        (DIVIDEND_ENTITLEMENTS, "read_entitlements"),
+        (DIVIDEND_WAIVERS, "read_waivers"),
+        (EARLY_DIVIDEND_CREDITS, "read_early_credits"),
+    ):
+        monkeypatch.setattr(de, attr, lenient(name, getattr(de, attr)))

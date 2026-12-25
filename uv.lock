@@ -226,7 +226,7 @@ wheels = [
 [[package]]
 name = "crucible"
 version = "0.1.0"
-source = { git = "https://github.com/nousergon/crucible?rev=78d60d204e98bb1149fff7818a8b30efc3714433#78d60d204e98bb1149fff7818a8b30efc3714433" }
+source = { git = "https://github.com/nousergon/crucible?rev=396998764bbec7a63052df1da2d52d4ef263b768#396998764bbec7a63052df1da2d52d4ef263b768" }
 dependencies = [
     { name = "boto3" },
     { name = "cvxpy" },
@@ -266,7 +266,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "crucible", git = "https://github.com/nousergon/crucible?rev=78d60d204e98bb1149fff7818a8b30efc3714433" },
+    { name = "crucible", git = "https://github.com/nousergon/crucible?rev=396998764bbec7a63052df1da2d52d4ef263b768" },
     { name = "ib-async", marker = "extra == 'ib'", specifier = "==2.1.0" },
     { name = "packaging", specifier = ">=24.0" },
     { name = "pydantic", specifier = ">=2" },
