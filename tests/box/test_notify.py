@@ -110,7 +110,16 @@ def test_trade_alert_text_is_the_executors(
 ) -> None:
     sent = _transport(monkeypatch)
     assert notify.send_trade_alert(**kwargs) is True  # type: ignore[arg-type]
-    assert sent == [(expected, {"message_thread_id": TRADES})]
+    assert sent == [
+        (
+            expected,
+            {
+                "message_thread_id": TRADES,
+                "severity": "info",
+                "source": "crucible-executor/trade-fill",
+            },
+        )
+    ]
 
 
 @pytest.mark.parametrize("fill_time", [None, "not a time"])
@@ -132,9 +141,30 @@ def test_a_trade_alert_re_routes_in_the_executors_order(
     body = TRADE_CASES[0][1]
     note = f"[re-routed: Telegram topic {TRADES} refused this message]\n{body}"
     assert sent == [
-        (body, {"message_thread_id": TRADES}),
-        (note, {"message_thread_id": OPS}),
-        (note, {"message_thread_id": None}),
+        (
+            body,
+            {
+                "message_thread_id": TRADES,
+                "severity": "info",
+                "source": "crucible-executor/trade-fill",
+            },
+        ),
+        (
+            note,
+            {
+                "message_thread_id": OPS,
+                "severity": "info",
+                "source": "crucible-executor/trade-fill",
+            },
+        ),
+        (
+            note,
+            {
+                "message_thread_id": None,
+                "severity": "info",
+                "source": "crucible-executor/trade-fill",
+            },
+        ),
     ]
     assert "delivered via topic None" in caplog.text
 
@@ -164,11 +194,22 @@ def test_essential_status_text_and_route_order(monkeypatch: pytest.MonkeyPatch) 
     sent = _transport(monkeypatch, refuse={OPS})
     assert notify.send_daemon_status("*Order book written*\nline two", essential=True) is True
     assert sent == [
-        ("*Order book written*\nline two", {"message_thread_id": OPS}),
+        (
+            "*Order book written*\nline two",
+            {
+                "message_thread_id": OPS,
+                "severity": "warning",
+                "source": "crucible-executor/session-summary",
+            },
+        ),
         (
             f"[re-routed: Telegram topic {OPS} refused this message]\n*Order book written*\nline "
             "two",
-            {"message_thread_id": None},
+            {
+                "message_thread_id": None,
+                "severity": "warning",
+                "source": "crucible-executor/session-summary",
+            },
         ),
     ]
 
@@ -176,16 +217,49 @@ def test_essential_status_text_and_route_order(monkeypatch: pytest.MonkeyPatch) 
 def test_non_essential_status_is_one_attempt_to_ops_health(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = _transport(monkeypatch, refuse={OPS})
     assert notify.send_daemon_status("plain status") is False
-    assert sent == [("plain status", {"message_thread_id": OPS})]
+    assert sent == [
+        (
+            "plain status",
+            {
+                "message_thread_id": OPS,
+                "severity": "warning",
+                "source": "crucible-executor/session-summary",
+            },
+        )
+    ]
 
 
 def test_trading_notice_text_and_route_order(monkeypatch: pytest.MonkeyPatch) -> None:
     sent = _transport(monkeypatch, refuse={TRADES, OPS})
     assert notify.send_trading_notice("*Market open*\nall good", auto_fix="Not needed") is True
     assert sent == [
-        ("*Market open*\nall good", {"message_thread_id": TRADES, "auto_fix": "Not needed"}),
-        ("*Market open*\nall good", {"message_thread_id": OPS, "auto_fix": "Not needed"}),
-        ("*Market open*\nall good", {"message_thread_id": None, "auto_fix": "Not needed"}),
+        (
+            "*Market open*\nall good",
+            {
+                "message_thread_id": TRADES,
+                "auto_fix": "Not needed",
+                "severity": "warning",
+                "source": "crucible-executor/v2-market-alert",
+            },
+        ),
+        (
+            "*Market open*\nall good",
+            {
+                "message_thread_id": OPS,
+                "auto_fix": "Not needed",
+                "severity": "warning",
+                "source": "crucible-executor/v2-market-alert",
+            },
+        ),
+        (
+            "*Market open*\nall good",
+            {
+                "message_thread_id": None,
+                "auto_fix": "Not needed",
+                "severity": "warning",
+                "source": "crucible-executor/v2-market-alert",
+            },
+        ),
     ]
 
 
@@ -193,7 +267,16 @@ def test_a_silent_trading_notice_is_sent_without_a_push(monkeypatch: pytest.Monk
     sent = _transport(monkeypatch)
     assert notify.send_trading_notice("m", auto_fix="x", silent=True) is True
     assert sent == [
-        ("m", {"message_thread_id": TRADES, "auto_fix": "x", "disable_notification": True})
+        (
+            "m",
+            {
+                "message_thread_id": TRADES,
+                "auto_fix": "x",
+                "severity": "warning",
+                "source": "crucible-executor/v2-market-alert",
+                "disable_notification": True,
+            },
+        )
     ]
 
 
@@ -217,8 +300,71 @@ def test_unset_or_malformed_topic_ids_fall_back_to_the_bare_chat(
     monkeypatch.delenv("FLOW_DOCTOR_TELEGRAM_THREAD_OPS_HEALTH")
     sent = _transport(monkeypatch)
     assert notify.send_trading_notice("m", auto_fix="x") is True
-    assert sent == [("m", {"message_thread_id": None, "auto_fix": "x"})]
+    assert sent == [
+        (
+            "m",
+            {
+                "message_thread_id": None,
+                "auto_fix": "x",
+                "severity": "warning",
+                "source": "crucible-executor/v2-market-alert",
+            },
+        )
+    ]
     assert notify._topic_thread_id("no-such-severity") is None  # pyright: ignore[reportPrivateUsage]
+
+
+def test_trade_fill_records_info_severity_and_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = _transport(monkeypatch)
+    assert notify.send_trade_alert("BUY", "AAPL", 1, 2.0) is True
+    _, kwargs = sent[0]
+    assert kwargs["severity"] == "info"
+    assert kwargs["source"] == "crucible-executor/trade-fill"
+
+
+def test_session_summary_records_info_severity_and_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from crucible_trader.box import trade_alert as alert
+    from tests.box.test_trade_alert import NOW, _store
+
+    sent = _transport(monkeypatch)
+    outcome = alert.run_alerts(
+        _store({"status": "ok"}),
+        now=NOW,
+        trade=lambda *_a, **_k: True,
+        status=notify.send_daemon_status,
+        state_dir=tmp_path,
+    )
+    assert outcome.delivered == 3 and not outcome.failed
+    summary_calls = [kw for text, kw in sent if "orders filled" in text]
+    assert len(summary_calls) == 1
+    assert summary_calls[0]["severity"] == "info"
+    assert summary_calls[0]["source"] == "crucible-executor/session-summary"
+
+
+def test_market_open_close_records_info_severity_and_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from krepis.telegram import INFORMATIONAL
+
+    from crucible_trader.box import market_alert as ma
+
+    sent = _transport(monkeypatch)
+    assert ma.send_market_notice("healthy", auto_fix=INFORMATIONAL) is True
+    _, kwargs = sent[0]
+    assert kwargs["severity"] == "info"
+    assert kwargs["source"] == "crucible-executor/v2-market-alert"
+
+
+def test_a_failure_notice_records_warning_or_above(monkeypatch: pytest.MonkeyPatch) -> None:
+    from crucible_trader.box import market_alert as ma
+
+    sent = _transport(monkeypatch)
+    assert ma.send_market_notice("failed", auto_fix="the watchdog restarts it") is True
+    _, kwargs = sent[0]
+    assert kwargs["severity"] in ("warning", "error", "critical")
+    assert kwargs["source"] == "crucible-executor/v2-market-alert"
 
 
 def test_the_topic_name_without_flow_doctor_wins_over_the_old_one(

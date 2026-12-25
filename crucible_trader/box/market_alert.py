@@ -87,7 +87,7 @@ from zoneinfo import ZoneInfo
 from krepis.telegram import INFORMATIONAL, brief_alert
 from krepis.trading_calendar import is_trading_day, previous_trading_day
 
-from crucible_trader.box.notify import send_trading_notice
+from crucible_trader.box.notify import MARKET_ALERT_SOURCE, send_trading_notice
 from crucible_trader.box.trade_alert import (
     ENTRY_WATCH_PREFIX,
     RUNS_PREFIX,
@@ -1048,9 +1048,16 @@ def render_close(f: CloseFacts) -> tuple[str, str]:
 
 
 def send_market_notice(text: str, *, auto_fix: str) -> bool:
-    """Send an OPEN/CLOSED notice; a healthy one (INFORMATIONAL) goes silent, so it is
+    """Send an OPEN/CLOSED notice; a healthy one (INFORMATIONAL) goes silent and is
     recorded as info. One with a failed check keeps its push (alpha-engine-config-I14071)."""
-    return send_trading_notice(text, auto_fix=auto_fix, silent=auto_fix == INFORMATIONAL)
+    healthy = auto_fix == INFORMATIONAL
+    return send_trading_notice(
+        text,
+        auto_fix=auto_fix,
+        silent=healthy,
+        severity="info" if healthy else "warning",
+        source=MARKET_ALERT_SOURCE,
+    )
 
 
 def _finish(headline: str, checks: Sequence[Check], auto_fix: str) -> tuple[str, str]:
@@ -1270,7 +1277,12 @@ def follow_up_open(
         ]
         what = ", ".join([*pending, *facts.unreadable])
         return Outcome("waiting", f"the open's lines have not recovered yet ({what})")
-    if not send(render_open_update(facts), auto_fix=INFORMATIONAL):
+    if not send(
+        render_open_update(facts),
+        auto_fix=INFORMATIONAL,
+        severity="info",
+        source=MARKET_ALERT_SOURCE,
+    ):
         return Outcome("failed", f"the open follow-up for {today} was not delivered")
     marker.write_text(f"{now.astimezone(dt.UTC).isoformat()}\n")
     return Outcome("sent", f"the open follow-up for {today} was sent")

@@ -36,6 +36,12 @@ from krepis.telegram import send_message
 
 logger = logging.getLogger(__name__)
 
+TRADE_FILL_SOURCE = "crucible-executor/trade-fill"
+SESSION_SUMMARY_SOURCE = "crucible-executor/session-summary"
+MARKET_ALERT_SOURCE = "crucible-executor/v2-market-alert"
+RELEASE_ALERT_SOURCE = "crucible-executor/release-alert"
+SESSION_WATCHDOG_SOURCE = "crucible-executor/session-watchdog"
+
 _ET = ZoneInfo("America/New_York")
 
 _TOPIC_BY_SEVERITY = {
@@ -77,9 +83,21 @@ def _routes(severity: str) -> list[int | None]:
     return routes
 
 
-def _send_routed(message: str, severity: str, label: str) -> bool:
-    """Deliver ``message`` on the first route Telegram accepts, saying which worked."""
-    routes = _routes(severity)
+def _send_routed(
+    message: str,
+    *,
+    severity: str,
+    source: str,
+    label: str,
+    route_severity: str | None = None,
+) -> bool:
+    """Deliver ``message`` on the first route Telegram accepts, saying which worked.
+
+    ``route_severity`` picks the forum topic; ``severity`` is recorded on the
+    alert event. They differ only when a message's topic must stay fixed while
+    its event severity is informational (the session summary).
+    """
+    routes = _routes(route_severity or severity)
     primary = routes[0]
     for i, thread in enumerate(routes):
         text = (
@@ -87,7 +105,7 @@ def _send_routed(message: str, severity: str, label: str) -> bool:
             if i == 0
             else f"[re-routed: Telegram topic {primary} refused this message]\n{message}"
         )
-        if not send_message(text, message_thread_id=thread):
+        if not send_message(text, message_thread_id=thread, severity=severity, source=source):
             continue
         if i == 0:
             logger.info("Telegram message sent: %s", label)
@@ -185,10 +203,16 @@ def send_trade_alert(
         realized_alpha_pct=realized_alpha_pct,
         days_held=days_held,
     )
-    return _send_routed(msg, "info", f"{action} {ticker}")
+    return _send_routed(msg, severity="info", source=TRADE_FILL_SOURCE, label=f"{action} {ticker}")
 
 
-def send_daemon_status(message: str, *, essential: bool = False) -> bool:
+def send_daemon_status(
+    message: str,
+    *,
+    essential: bool = False,
+    severity: str = "warning",
+    source: str = SESSION_SUMMARY_SOURCE,
+) -> bool:
     """Send a general status message (daemon start/stop, errors, IB events).
 
     Sends through ``krepis.telegram`` directly; flow-doctor is not a dependency
@@ -197,14 +221,38 @@ def send_daemon_status(message: str, *, essential: bool = False) -> bool:
     failed order): it is sent directly on every route in turn (ops-health, then
     the bare chat) instead of being dropped when the topic refuses it. A
     non-essential message is one attempt to the ops-health topic.
+
+    Routing stays on the ops-health topic; ``severity`` is what the alert
+    event records (the session summary is ``info`` when healthy, a failure
+    keeps ``warning``).
     """
     if essential:
         label = message.split("\n", 1)[0].replace("*", "").strip()
-        return _send_routed(message, "warning", label)
-    return bool(send_message(message, message_thread_id=_topic_thread_id("warning")))
+        return _send_routed(
+            message,
+            severity=severity,
+            source=source,
+            label=label,
+            route_severity="warning",
+        )
+    return bool(
+        send_message(
+            message,
+            message_thread_id=_topic_thread_id("warning"),
+            severity=severity,
+            source=source,
+        )
+    )
 
 
-def send_trading_notice(message: str, *, auto_fix: str, silent: bool = False) -> bool:
+def send_trading_notice(
+    message: str,
+    *,
+    auto_fix: str,
+    silent: bool = False,
+    severity: str = "warning",
+    source: str = MARKET_ALERT_SOURCE,
+) -> bool:
     """Send a daily trading notice straight to the ``#trades`` topic.
 
     For the v2 market-open and market-close notices (alpha-engine-config-I12024):
@@ -212,8 +260,9 @@ def send_trading_notice(message: str, *, auto_fix: str, silent: bool = False) ->
     ``INFORMATIONAL`` carries none). Routes, in order: the ``#trades`` topic,
     the ops-health topic, then the chat with no topic.
 
-    ``silent`` sends without a phone push, which krepis records as severity
-    ``info`` rather than ``warning`` (alpha-engine-config-I14071).
+    ``silent`` sends without a phone push. ``severity`` is recorded on the
+    alert event: a healthy OPEN/CLOSED notice is ``info``; one with a failed
+    check keeps ``warning`` or above (alpha-engine-config-I14071).
     """
     routes = _routes("info")
     primary = routes[0]
@@ -221,10 +270,21 @@ def send_trading_notice(message: str, *, auto_fix: str, silent: bool = False) ->
     for i, thread in enumerate(routes):
         if (
             send_message(
-                message, message_thread_id=thread, auto_fix=auto_fix, disable_notification=True
+                message,
+                message_thread_id=thread,
+                auto_fix=auto_fix,
+                severity=severity,
+                source=source,
+                disable_notification=True,
             )
             if silent
-            else send_message(message, message_thread_id=thread, auto_fix=auto_fix)
+            else send_message(
+                message,
+                message_thread_id=thread,
+                auto_fix=auto_fix,
+                severity=severity,
+                source=source,
+            )
         ):
             if i:
                 logger.warning(
