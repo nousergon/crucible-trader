@@ -51,8 +51,9 @@ is loaded and no gateway is connected; the plan is filled by simulation at the
 session close when ``CRUCIBLE_TRADER_SIMULATED_FILLS=on`` and is shadow
 otherwise (`crucible_trader.simulated_broker`). The routing switch present in
 staging, or simulated fills switched on outside it, raise before anything
-opens. Outside staging, with the flag unset or ``off``, the path below is the
-prod path unchanged.
+opens. Only there, ``--run-mode replay --date`` replays a past trading day.
+Outside staging, with the flag unset or ``off``, the path below is the prod
+path unchanged.
 
 **The hold-book safeguard is handed a READ-ONLY broker**
 (:class:`ReadOnlyHoldControl`, over a `readonly` gateway session): a `hold`
@@ -634,6 +635,7 @@ def run_staging_session(
     installed_version: str,
     clock: Callable[[], dt.datetime] = utcnow,
     run_mode: str | None = None,
+    trading_day: dt.date | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> RunContext:
     """Run one STAGING session as `trader.session`: no broker, no SDK, no connection.
@@ -707,6 +709,7 @@ def run_staging_session(
         SESSION_JOB,
         body,
         store=store,
+        trading_day=trading_day,
         now=clock(),
         run_mode=run_mode,
         transient_retry=False,
@@ -726,15 +729,22 @@ def main(
     """Box entry point (`scripts/trader_pinned.sh daily_session`)."""
     parser = argparse.ArgumentParser(prog="crucible_trader.daily_session")
     parser.add_argument("--run-mode", choices=("live", "replay"), default="live")
+    parser.add_argument(
+        "--date",
+        type=dt.date.fromisoformat,
+        help="staging replays only: the trading day to replay, as the run's record names it",
+    )
     args = parser.parse_args(argv)
     today = clock().astimezone(NYSE_ZONE).date()
-    if not is_trading_day(today):
+    if args.date is None and not is_trading_day(today):
         printer(f"SKIP: {today} is not an NYSE session; a session serves trading days only")
         return 0
     source = None if environ is None else dict(environ)
     # `None` outside staging, so the prod path below is exactly what it was.
     # Raises -- before any SDK load -- on routing in staging or simulation in prod.
     staging = StagingSessionConfig.from_env(source)
+    if args.date is not None and (staging is None or args.run_mode != "replay"):
+        parser.error("--date is for a staging replay: NE_ENV=staging and --run-mode replay")
     if staging is not None:
         ctx = run_staging_session(
             open_configured_store(Settings.from_env(source)),
@@ -742,6 +752,7 @@ def main(
             installed_version=version_reader(),
             clock=clock,
             run_mode=args.run_mode,
+            trading_day=args.date,
             environ=source,
         )
         mode = "simulated" if staging.simulated else "shadow"

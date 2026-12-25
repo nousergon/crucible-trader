@@ -529,6 +529,39 @@ class TestAStagingSession:
         assert simulated["value"] == 2.0
         assert "no broker" in simulated["status_reason"]
 
+    def test_a_replay_serves_the_named_day_whatever_the_clock_says(
+        self, store, monkeypatch
+    ) -> None:
+        """Without the day, a replay finds no feed for today, holds and still says ok."""
+        _simulated_world(store, monkeypatch)
+        code = main(
+            ["--run-mode", "replay", "--date", BOUND],
+            environ=_staging_env(store),
+            sdk_loader=_no_sdk,
+            version_reader=lambda: VERSION,
+            clock=lambda: dt.datetime(2026, 10, 3, 15, 0, tzinfo=dt.UTC),  # a Saturday
+            printer=lambda line: None,
+        )
+
+        assert code == 0
+        manifest = json.loads(store.get_bytes(manifest_key(SESSION_JOB, BOUND)))
+        assert (manifest["status"], manifest["run_mode"]) == ("ok", "replay")
+        assert _served_metric(manifest)["value"] == 1.0
+        assert store.exists(simulated_fills_key(BOUND))
+
+    @pytest.mark.parametrize(
+        ("mode", "env"), [("replay", {"NE_ENV": "prod"}), ("live", {"NE_ENV": "staging"})]
+    )
+    def test_the_day_is_the_clocks_outside_a_staging_replay(self, store, mode, env) -> None:
+        with pytest.raises(SystemExit):
+            main(
+                ["--run-mode", mode, "--date", BOUND],
+                environ=environ_for(store.root, **env),
+                sdk_loader=_no_sdk,
+                version_reader=lambda: VERSION,
+                clock=lambda: NOW,
+            )
+
     @pytest.mark.parametrize("release_sha", ["", "d" * 40])
     def test_it_checks_the_wheel_against_the_installed_release(
         self, store, monkeypatch, release_sha
