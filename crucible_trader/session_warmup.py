@@ -22,7 +22,7 @@ download that the warm-up already made.
 
 **What it never does.** It connects to nothing: no IB Gateway, no account read,
 no store read or write (the pin and wheel are read by the script, before this
-runs). It imports the session's modules and the broker SDK, and reads one file
+runs). It imports the daily units' modules and the broker SDK, and reads one file
 the harness ships, and that is all. The gateway's port is checked by the
 executor's own pre-open check.
 """
@@ -38,8 +38,18 @@ from crucible.manifest import load_schema
 
 from crucible_trader.broker_session import load_sdk
 
-#: The module the 09:30 unit runs (``trader_pinned.sh daily_session``).
-SESSION_MODULE = "crucible_trader.daily_session"
+#: The modules the box's daily units run on the same pinned release: the 09:30
+#: session (``trader_pinned.sh daily_session``), the shadow books, and the
+#: 16:45 reconcile (``trader_reconcile.sh``, which runs ``commands``). The
+#: reconcile builds its venv the same way, so a checkout that needs a newer
+#: release than the pin fails here at 09:00, not at 16:45 (measured 2026-12-24:
+#: the checkout read ``crucible.ledger_declarations``, which the pinned release
+#: predates).
+DAILY_MODULES = (
+    "crucible_trader.daily_session",
+    "crucible_trader.shadow_books_daily",
+    "crucible_trader.commands",
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -50,7 +60,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     step = "the session's modules"
     try:
-        importlib.import_module(SESSION_MODULE)
+        for module in DAILY_MODULES:
+            step = f"the daily module {module}"
+            importlib.import_module(module)
         step = "the broker SDK (the ib extra)"
         sdk = load_sdk()
         step = "the run-manifest schema the harness ships"

@@ -137,9 +137,20 @@ def test_the_pinned_warmup_propagates_an_actionable_failure(
 def test_a_session_module_that_does_not_import_fails_naming_the_step(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(session_warmup, "SESSION_MODULE", "crucible_trader.no_such_module")
+    monkeypatch.setattr(
+        session_warmup,
+        "DAILY_MODULES",
+        ("crucible_trader.daily_session", "crucible_trader.no_such_module"),
+    )
     assert session_warmup.main([]) == 1
-    assert "FAILED at the session's modules: ModuleNotFoundError" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "FAILED at the daily module crucible_trader.no_such_module: ModuleNotFoundError" in err
+
+
+def test_the_warmup_imports_the_reconcile_entry_point() -> None:
+    # trader_reconcile.sh runs crucible_trader.commands on the same pinned
+    # release; a checkout it cannot import must fail the 09:00 warm-up.
+    assert "crucible_trader.commands" in session_warmup.DAILY_MODULES
 
 
 @pytest.mark.usefixtures("sdk")
