@@ -67,6 +67,7 @@ from crucible_trader.box.market_alert import (
     follow_up_open,
 )
 from crucible_trader.box.market_alert import Outcome as FollowUp
+from crucible_trader.box.notify import RELEASE_ALERT_SOURCE, send_trading_notice
 from crucible_trader.box.trade_alert import TRADER_ENV, Doc, Store, open_store, read_env_file
 
 logger = logging.getLogger(__name__)
@@ -360,7 +361,12 @@ def tick(
         key = order_key(entry)
         if key in alerted:
             continue
-        if send(release_message(entry, watch), auto_fix=INFORMATIONAL):
+        if send(
+            release_message(entry, watch),
+            auto_fix=INFORMATIONAL,
+            severity="info",
+            source=RELEASE_ALERT_SOURCE,
+        ):
             alerted.add(key)
             save_alerted(state_path, alerted)
             sent += 1
@@ -394,8 +400,6 @@ def _follow_up(
 
 def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> int:
     """``python -m crucible_trader.box.release_alert``; takes no arguments."""
-    from crucible_trader.box.notify import send_trading_notice
-
     args = list(sys.argv[1:] if argv is None else argv)
     if args:
         print(f"usage: v2_release_alert (no arguments); got {args!r}", file=sys.stderr)

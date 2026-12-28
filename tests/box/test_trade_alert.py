@@ -111,15 +111,17 @@ class _Recorder:
     def __init__(self, result: bool = True) -> None:
         self.trades: list[tuple[Any, ...]] = []
         self.statuses: list[str] = []
+        self.status_meta: list[tuple[str, str]] = []
         self.result = result
 
     def trade(self, *args: Any, **kwargs: Any) -> bool:
         self.trades.append((*args, kwargs))
         return self.result
 
-    def status(self, message: str, *, essential: bool) -> bool:
+    def status(self, message: str, *, essential: bool, severity: str, source: str) -> bool:
         assert essential
         self.statuses.append(message)
+        self.status_meta.append((severity, source))
         return self.result
 
 
@@ -135,6 +137,7 @@ def test_every_fill_is_alerted_and_the_session_summarised() -> None:
     assert summary.startswith(f"*v2 session {DAY}: 2/2 orders filled*")
     assert "Sells $1,005 · Buys $2,010" in summary and "Shortfall -6.3 bps (OK)" in summary
     assert "Champion: m:arm:abc" in summary
+    assert rec.status_meta == [("info", "crucible-executor/session-summary")]
 
 
 def test_an_unfilled_order_is_named_and_not_alerted_as_a_trade() -> None:
@@ -198,6 +201,13 @@ def test_a_failed_run_counts_its_partial_fills_apart() -> None:
 def test_split_fills_buckets_each_order_once(quantity: float, filled: float, bucket: int) -> None:
     buckets = alert.split_fills([{"symbol": "X", "quantity": quantity, "filled_quantity": filled}])
     assert [len(b) for b in buckets] == [int(i == bucket) for i in range(3)]
+
+
+def test_a_failed_summary_keeps_warning_severity() -> None:
+    rec = _Recorder()
+    run = {"status": "failed", "reason": "RiskCapExceededError: PLTR over the per-order cap"}
+    alert.run_alerts(_store(run), now=NOW, trade=rec.trade, status=rec.status)
+    assert rec.status_meta == [("warning", "crucible-executor/session-summary")]
 
 
 def test_a_refused_book_says_no_orders_and_why() -> None:

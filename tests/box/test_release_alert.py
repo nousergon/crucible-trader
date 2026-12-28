@@ -120,7 +120,7 @@ class _Send:
         self.results = list(results)
         self.texts: list[str] = []
 
-    def __call__(self, text: str, *, auto_fix: str) -> bool:
+    def __call__(self, text: str, *, auto_fix: str, **_kwargs: Any) -> bool:
         self.texts.append(text)
         return self.results.pop(0) if self.results else True
 
