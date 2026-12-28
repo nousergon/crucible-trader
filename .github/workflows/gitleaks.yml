@@ -10,6 +10,8 @@
 name: Gitleaks scan
 
 on:
+  # Before the merge: what a public repository's main holds can't be taken back.
+  pull_request:
   push:
     branches: [main]
   schedule:
