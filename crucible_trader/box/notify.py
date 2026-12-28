@@ -7,9 +7,11 @@ that notifier, and the credentials and topic ids come from the same places: the
 bot token and chat id are resolved by :func:`krepis.telegram.send_message`
 (``TELEGRAM_BOT_TOKEN`` / ``TELEGRAM_CHAT_ID``, else the secret store behind
 :func:`krepis.telegram.get_secret`), and the forum topics from the
-``TELEGRAM_TOPIC_*`` environment variables. Until every box environment carries
-those, the executor's older ``FLOW_DOCTOR_TELEGRAM_THREAD_*`` names are read as
-a fallback (flow-doctor is being retired). No new secret name.
+``TELEGRAM_TOPIC_*`` environment variables, else the executor's older
+``FLOW_DOCTOR_TELEGRAM_THREAD_*`` variables, else the parameters of that older
+name in the same secret store the bot token comes from (where the executor's
+own topic ids live; the box units set no topic variable). flow-doctor is being
+retired. No new secret name.
 
 **flow-doctor is not a dependency of this package.** The executor notifier
 routed trade alerts and daemon status through flow-doctor and fell back to the
@@ -32,6 +34,7 @@ import os
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
+from krepis.secrets import get_secret
 from krepis.telegram import send_message
 
 logger = logging.getLogger(__name__)
@@ -59,6 +62,9 @@ def _topic_thread_id(severity: str) -> int | None:
         (v for prefix in _TOPIC_ENV_PREFIXES if (v := os.environ.get(prefix + topic, "")).strip()),
         "",
     )
+    if not raw.strip():
+        # The store keeps the topic ids under the executor's name only.
+        raw = get_secret(_TOPIC_ENV_PREFIXES[-1] + topic, required=False) or ""
     try:
         return int(raw) if raw.strip() else None
     except ValueError:
