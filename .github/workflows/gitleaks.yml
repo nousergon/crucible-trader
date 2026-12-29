@@ -10,6 +10,8 @@
 name: Gitleaks scan
 
 on:
+  # Before the merge: what a public repository's main holds can't be taken back.
+  pull_request:
   push:
     branches: [main]
   schedule:
@@ -22,4 +24,7 @@ permissions:
 
 jobs:
   gitleaks:
-    uses: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8 # main 2026-10-22
+    uses: nousergon/nousergon-lib/.github/workflows/gitleaks-scan.yml@025333371d7599361da65e36d4bbf7e12b989432 # v0.124.524
+    with:
+      # The lines a pull request adds must hold nothing private.
+      publication: true
