@@ -333,8 +333,7 @@ def send_ops_alert(
 
     page = severity.lower() in alerts.SEVERITY_PHONE_PUSH
     try:
-        # krepis types `episode_attributes` as a bare `dict`; this call does not pass it.
-        result = alerts.publish(  # pyright: ignore[reportUnknownMemberType]
+        result = alerts.publish(
             message,
             severity=severity,
             source=source,
