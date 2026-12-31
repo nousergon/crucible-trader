@@ -9,6 +9,7 @@ import pytest
 from crucible.keys import trader_broker_statement_key, trader_reconciliation_key
 from crucible.store import LocalStore
 
+from crucible_trader import ledger_views
 from crucible_trader.exception_record import exceptions_key
 from crucible_trader.ledger import (
     CASH,
@@ -289,6 +290,28 @@ class TestPublish:
         write(store, JOURNALS, {D1: recon(D1), D2: GAP_DAY})
         publish_ledger_views(store, day=D2)
         assert publish_ledger_views(store, day=D2) == [ledger_views_key(T, D2)]
+
+    def test_a_day_written_before_its_closes_gets_its_pnl_on_the_next_run(self, store, monkeypatch):
+        # The reconcile runs before the day's closes reach the price panel
+        # (strategy#417): every day's P&L stayed unknown for good.
+        closes = {D1: {"AAA": 30.0}}
+        monkeypatch.setattr(
+            ledger_views,
+            "panel_close_source",
+            lambda _store: (
+                lambda day, tickers: {t: closes[day][t] for t in tickers if day in closes}
+            ),  # noqa: E501
+        )
+        quiet = {D1: (OPEN, BUY, FEE), D2: (), D3: ()}
+        write(store, quiet, {D1: recon(D1), D2: recon(D2), D3: recon(D3)})
+        publish_ledger_views(store, day=D2)
+        assert read(store, D2)["pnl_today"]["reason"] == f"no settled close on {D2} for AAA"
+        closes[D2] = {"AAA": 31.0}
+        assert publish_ledger_views(store, day=D3) == [
+            ledger_views_key(T, D2),
+            ledger_views_key(T, D3),
+        ]
+        assert read(store, D2)["pnl_today"]["status"] == "known"
 
     def test_a_day_without_its_reconciliation_view_is_skipped(self, store):
         write(store, JOURNALS, {D2: GAP_DAY})
