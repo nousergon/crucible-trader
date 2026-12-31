@@ -40,7 +40,10 @@ books records, step 5h does not WORM-lock them, and a later run rewrites them.
 **Never raises.** :func:`publish_ledger_views` is step 5d' of
 ``trader.reconcile``. A failure logs and returns ``None``; the job's decision,
 page and metrics are exactly what they were without it. Each run also
-backfills every earlier journal day that has no views document yet.
+backfills every earlier journal day that has no views document yet, and
+rewrites every earlier one whose ``pnl_today`` waited only for settled closes:
+the reconcile runs before the day's closes reach the price panel, so a day's
+P&L becomes known on the next run.
 """
 
 from __future__ import annotations
@@ -533,10 +536,31 @@ def pnl_today_metric(
     return {**row, "value": total / 100, "status": "OK", "status_reason": span}
 
 
+#: The reasons of a ``pnl_today`` that the next run can make known: the
+#: reconcile runs at 16:45 New York time, before that day's settled closes are
+#: in the price panel, so a day is first written with one of these and must be
+#: rewritten once its closes arrive.
+_AWAITING_CLOSES = ("no settled close on ", "no settled closes were available")
+
+
+def _awaits_closes(store: Store, key: str) -> bool:
+    """Whether the stored views document at ``key`` has a ``pnl_today`` that
+    is unknown only for want of settled closes."""
+    document: object = json.loads(store.get_bytes(key).decode("utf-8"))
+    if not isinstance(document, dict):
+        return False
+    pnl = cast("dict[str, object]", document).get("pnl_today")
+    if not isinstance(pnl, dict):
+        return False
+    pnl = cast("dict[str, object]", pnl)
+    return pnl.get("status") == "unknown" and str(pnl.get("reason")).startswith(_AWAITING_CLOSES)
+
+
 def publish_ledger_views(
     store: Store, *, day: str, tenant: str = PAPER_FUND_TENANT
 ) -> list[str] | None:
-    """Step 5d': write ``day``'s views document and every earlier missing one.
+    """Step 5d': write ``day``'s views document, every earlier missing one,
+    and every earlier one whose ``pnl_today`` waited only for settled closes.
     Returns the keys written; NEVER raises (``None`` on failure)."""
     try:
         journals = load_journals(store, tenant, before=_AFTER_EVERY_DAY)
@@ -553,7 +577,9 @@ def publish_ledger_views(
         for d in sorted(x for x in journals if x <= day):
             key = ledger_views_key(tenant, d)
             view_key = ledger_reconciliation_key(tenant, d)
-            if (d != day and key in present) or not store.exists(view_key):
+            if (d != day and key in present and not _awaits_closes(store, key)) or not (
+                store.exists(view_key)
+            ):
                 continue
             reconciliation = json.loads(store.get_bytes(view_key).decode("utf-8"))
             document = day_views(
