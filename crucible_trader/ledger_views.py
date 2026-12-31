@@ -547,12 +547,10 @@ def _awaits_closes(store: Store, key: str) -> bool:
     """Whether the stored views document at ``key`` has a ``pnl_today`` that
     is unknown only for want of settled closes."""
     document: object = json.loads(store.get_bytes(key).decode("utf-8"))
-    if not isinstance(document, dict):
-        return False
-    pnl = cast("dict[str, object]", document).get("pnl_today")
-    if not isinstance(pnl, dict):
-        return False
-    pnl = cast("dict[str, object]", pnl)
+    pnl = (
+        cast("dict[str, object]", document).get("pnl_today") if isinstance(document, dict) else None
+    )
+    pnl = cast("dict[str, object]", pnl) if isinstance(pnl, dict) else {}
     return pnl.get("status") == "unknown" and str(pnl.get("reason")).startswith(_AWAITING_CLOSES)
 
 
