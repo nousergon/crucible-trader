@@ -1121,13 +1121,21 @@ def record_pnl_today(ctx: RunContext, *, day: str, now: str, written: Sequence[s
     The reconcile runs before ``day``'s settled closes reach the price panel,
     so ``day`` itself is normally unknown and the newest known day is the one
     before it, which step 5d' has just rewritten. The row's reason names the
-    span it covers. ``written`` is what this run's step 5d' published. Only a
-    document this run wrote is read: when the refresh failed, a copy left by
-    an earlier run could predate a correction, so the day reads unreported."""
+    span it covers. ``written`` is what this run's step 5d' published. When the
+    refresh failed (``None``) nothing is read: a copy left by an earlier run
+    could predate a correction, so the day reads unreported. Otherwise the
+    stored documents of earlier days are candidates too, because step 5d'
+    rewrites an earlier day only while it waits for closes: a rerun, which
+    finds the day before already known, records the same row as the first run."""
     key = ledger_views_key(PAPER_FUND_TENANT, day)
     try:
         chosen: tuple[str, object] = (key, None)
-        for candidate in sorted(written or (), reverse=True):
+        stored = (
+            {k for k in ctx.store.list_keys(key[: key.rindex("/") + 1]) if k < key}
+            if written is not None
+            else set[str]()
+        )
+        for candidate in sorted({*(written or ()), *stored}, reverse=True):
             try:
                 document: object = json.loads(ctx.store.get_bytes(candidate).decode("utf-8"))
             except Exception:  # noqa: BLE001 - an unreadable views document is a row, not a raise
