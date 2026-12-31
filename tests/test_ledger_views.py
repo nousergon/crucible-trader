@@ -293,7 +293,7 @@ class TestPublish:
 
     def test_a_day_written_before_its_closes_gets_its_pnl_on_the_next_run(self, store, monkeypatch):
         # The reconcile runs before the day's closes reach the price panel
-        # (strategy#417): every day's P&L stayed unknown for good.
+        # so every day's P&L stayed unknown for good.
         closes = {D1: {"AAA": 30.0}}
         monkeypatch.setattr(
             ledger_views,

@@ -539,7 +539,7 @@ def pnl_today_metric(
 #: The reasons of a ``pnl_today`` that the next run can make known: the
 #: reconcile runs at 16:45 New York time, before that day's settled closes are
 #: in the price panel, so a day is first written with one of these and must be
-#: rewritten once its closes arrive (strategy#417).
+#: rewritten once its closes arrive.
 _AWAITING_CLOSES = ("no settled close on ", "no settled closes were available")
 
 
