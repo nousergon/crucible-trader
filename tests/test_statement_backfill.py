@@ -32,6 +32,7 @@ from crucible_trader.statement_backfill import (
     parse_flex_statement,
     parse_statement,
 )
+from crucible_trader.strategy_expectancy import expectancy_key
 
 ANCHOR, DAY = "2026-09-08", "2026-09-09"
 #: Sunday 2026-11-08 02:00Z: outside the window. Monday 15:00Z is 10:00 ET, inside.
@@ -734,7 +735,13 @@ class TestPartialApply:
         # The journal the stopped apply wrote is verified, not re-written; the
         # rest it wrote replays byte for byte and is skipped. All of it is locked.
         assert journal_key("nous-ergon-paper", DAY) in first
-        assert set(first) - {journal_key("nous-ergon-paper", DAY)} <= set(summary["written"])
+        # The day's strategy-expectancy document (I15418) is create-once, so the
+        # resumed apply finds it filed and does not list it again.
+        replayed = set(first) - {
+            journal_key("nous-ergon-paper", DAY),
+            expectancy_key("nous-ergon-paper", DAY),
+        }
+        assert replayed <= set(summary["written"])
         books = {f"crucible/{k}" for k in [*first, *written] if is_books_key(k)}
         assert set(client.retention) == books
 
