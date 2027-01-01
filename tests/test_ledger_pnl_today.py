@@ -217,3 +217,36 @@ def test_a_failure_to_record_never_reaches_the_job(tmp_path):
 
     ctx = SimpleNamespace(store=LocalStore(tmp_path), record_metric=refuse)
     record_pnl_today(ctx, day=D2, now=NOW, written=None)  # logs, does not raise
+
+
+def test_the_row_carries_the_newest_known_day_when_today_waits_for_its_closes(tmp_path):
+    # The reconcile runs before the day's closes reach the panel, so the row
+    # read "unknown" every day; the day before, just rewritten, is known.
+    store = LocalStore(tmp_path)
+    recorded: list[dict[str, object]] = []
+    ctx = SimpleNamespace(store=store, record_metric=recorded.append)
+    d3 = "2026-12-23"
+    earlier, today = ledger_views_key(T, D2), ledger_views_key(T, d3)
+    store.put_bytes(earlier, json.dumps({"pnl_today": pnl()}).encode())
+    waiting = {"status": "unknown", "reason": f"no settled close on {d3} for AAA"}
+    store.put_bytes(today, json.dumps({"pnl_today": waiting}).encode())
+    record_pnl_today(ctx, day=d3, now=NOW, written=[earlier, today])
+    assert (recorded[0]["status"], recorded[0]["status_reason"]) == ("OK", f"{D1} to {D2}")
+    assert recorded[0]["source_path"] == earlier
+
+
+def test_a_rerun_that_finds_the_day_before_known_records_the_same_row(tmp_path):
+    # The rerun's step 5d' writes only today's document: the day before is
+    # already known, so it is not rewritten, and the row must not regress.
+    store = LocalStore(tmp_path)
+    recorded: list[dict[str, object]] = []
+    ctx = SimpleNamespace(store=store, record_metric=recorded.append)
+    d3 = "2026-12-23"
+    earlier, today = ledger_views_key(T, D2), ledger_views_key(T, d3)
+    store.put_bytes(earlier, json.dumps({"pnl_today": pnl()}).encode())
+    waiting = {"status": "unknown", "reason": f"no settled close on {d3} for AAA"}
+    store.put_bytes(today, json.dumps({"pnl_today": waiting}).encode())
+    record_pnl_today(ctx, day=d3, now=NOW, written=[earlier, today])
+    record_pnl_today(ctx, day=d3, now=NOW, written=[today])
+    assert recorded[0] == recorded[1]
+    assert recorded[1]["status"] == "OK"

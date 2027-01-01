@@ -1113,29 +1113,50 @@ def file_exception_score(ctx: RunContext, *, now: str) -> None:
 
 
 def record_pnl_today(ctx: RunContext, *, day: str, now: str, written: Sequence[str] | None) -> None:
-    """Record ``ledger_pnl_today`` from ``day``'s views document. Never
-    raises: an unreadable document is an ``UNREPORTED`` row, and a failure to
-    record is logged, never allowed to change what the job decides or pages.
+    """Record ``ledger_pnl_today`` from the newest views document this run
+    wrote whose P&L is known, else from ``day``'s. Never raises: an unreadable
+    document is an ``UNREPORTED`` row, and a failure to record is logged,
+    never allowed to change what the job decides or pages.
 
-    ``written`` is what this run's step 5d' published. Only a document this
-    run wrote is read: when the refresh failed, a copy left by an earlier run
-    of the same day could predate a correction, so the day reads unreported."""
+    The reconcile runs before ``day``'s settled closes reach the price panel,
+    so ``day`` itself is normally unknown and the newest known day is the one
+    before it, which step 5d' has just rewritten. The row's reason names the
+    span it covers. ``written`` is what this run's step 5d' published. When the
+    refresh failed (``None``) nothing is read: a copy left by an earlier run
+    could predate a correction, so the day reads unreported. Otherwise the
+    stored documents of earlier days are candidates too, because step 5d'
+    rewrites an earlier day only while it waits for closes: a rerun, which
+    finds the day before already known, records the same row as the first run."""
     key = ledger_views_key(PAPER_FUND_TENANT, day)
     try:
-        try:
-            document = (
-                json.loads(ctx.store.get_bytes(key).decode("utf-8"))
-                if written is not None and key in written
+        chosen: tuple[str, object] = (key, None)
+        stored = (
+            {k for k in ctx.store.list_keys(key[: key.rindex("/") + 1]) if k < key}
+            if written is not None
+            else set[str]()
+        )
+        for candidate in sorted({*(written or ()), *stored}, reverse=True):
+            try:
+                document: object = json.loads(ctx.store.get_bytes(candidate).decode("utf-8"))
+            except Exception:  # noqa: BLE001 - an unreadable views document is a row, not a raise
+                _LOG.warning("ledger views %s unreadable; P&L unreported", candidate, exc_info=True)
+                document = None
+            if candidate == key:
+                chosen = (key, document)
+            pnl = (
+                cast("dict[str, object]", document).get("pnl_today")
+                if isinstance(document, dict)
                 else None
             )
-        except Exception:  # noqa: BLE001 - an unreadable views document is a row, not a raise
-            _LOG.warning("ledger views for %s unreadable; P&L unreported", day, exc_info=True)
-            document = None
+            if isinstance(pnl, dict) and cast("dict[str, object]", pnl).get("status") == "known":
+                chosen = (candidate, cast("object", document))
+                break
+        source, document = chosen
         ctx.record_metric(
             pnl_today_metric(
                 cast("dict[str, object]", document) if isinstance(document, dict) else None,
                 day=day,
-                source_path=key,
+                source_path=source,
                 now=now,
             )
         )
